@@ -1361,6 +1361,13 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     }
     instance->mutations_exclusive_.store(sync_kind == SVS_SYNC_KIND_NONE,
                                          std::memory_order_release);
+    // The FINE_GRAIN loader keeps the saved deleted slots; restore their ids
+    // so the consolidation trigger counts them.
+    if (sync_kind != SVS_SYNC_KIND_NONE) {
+      absl::MutexLock map_lock(&instance->label_mutex_);
+      instance->deleted_ids_.assign(header.deleted_ids().begin(),
+                                    header.deleted_ids().end());
+    }
 
     // Terminator invariant (design.md): consumed_sentinel() implies AtEnd();
     // AtEnd() == false either way means SVS stopped before the payload end.
@@ -2208,10 +2215,16 @@ template <typename T>
 absl::Status VectorSVS<T>::SaveIndexImpl(
     RDBChunkOutputStream chunked_out) const {
 #if defined(__linux__) && defined(__x86_64__)
-  // Writer, not reader: svs_index_save_stream consolidates and compacts the
-  // live index before serializing, so a foreground save must exclude
-  // searches. Safe in the fork child, where suspended pools hold no locks.
+  // Writer, not reader: it keeps the deleted ids below consistent with the
+  // payload (mutations and consolidation hold the reader side), and a
+  // non-FINE_GRAIN svs_index_save_stream consolidates and compacts the live
+  // index, so it must exclude searches. Safe in the fork child, where
+  // suspended pools hold no locks.
   absl::WriterMutexLock lock(&resize_mutex_);
+  // A FINE_GRAIN save keeps deleted slots as they are; any other consolidates
+  // and compacts them.
+  const bool keeps_deleted_slots =
+      !mutations_exclusive_.load(std::memory_order_acquire);
 
   // Deletes only mark SVS slots, so a handle can outlive its last live
   // entry; SVS's save cannot compact an index with none, so save it as the
@@ -2246,6 +2259,10 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
   } else {
     FillSvsVamanaProto(build_config_, header.mutable_build_config());
   }
+  if (has_index && !unavailable && keeps_deleted_slots) {
+    absl::ReaderMutexLock map_lock(&label_mutex_);
+    header.mutable_deleted_ids()->Add(deleted_ids_.begin(), deleted_ids_.end());
+  }
 
   std::string serialized;
   if (!header.SerializeToString(&serialized)) {
@@ -2268,9 +2285,11 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
     if (!adapter.status().ok()) return adapter.status();
     return SvsErrorToStatus(err.get(), "index_save_stream");
   }
-  // The save consolidated and compacted the index.
-  absl::MutexLock map_lock(&label_mutex_);
-  deleted_ids_.clear();
+  if (!keeps_deleted_slots) {
+    // The save consolidated and compacted the index.
+    absl::MutexLock map_lock(&label_mutex_);
+    deleted_ids_.clear();
+  }
   return absl::OkStatus();
 #else
   (void)chunked_out;
