@@ -1628,7 +1628,9 @@ TEST_F(VectorSVSTest, DeletedIdsSurviveSave) {
 
   FakeSafeRDB rdb;
   VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), kDeletes);
+  // The source SVS pin consolidates and compacts on save instead.
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index),
+            SvsCApiPrebuilt() ? kDeletes : 0u);
 }
 
 // -- Per-field footprint
@@ -1703,6 +1705,9 @@ TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
 // and the header carries their ids, so a loaded index keeps the same deleted
 // slots and counts them toward the next consolidation, which reclaims them.
 TEST_F(VectorSVSTest, LoadedIndexKeepsDeletedSlots) {
+  if (!SvsCApiPrebuilt()) {
+    GTEST_SKIP() << "the source SVS pin consolidates and compacts on save";
+  }
   constexpr int kDim = 128;  // 512-byte vectors: 128 per 64 KiB block
   const size_t kKeys = 2000;
   const size_t kDeletes = 1000;  // below the 1024 consolidation trigger
@@ -1876,6 +1881,12 @@ TEST_F(VectorSVSTest, KeptSlotPayloadIsMarkedForOlderReaders) {
   ASSERT_TRUE(chunk.ok());
   data_model::SVSIndexHeader header;
   ASSERT_TRUE(header.ParseFromString((*chunk)->binary_content()));
+  if (!SvsCApiPrebuilt()) {
+    // The source SVS pin compacted the payload: an ordinary header.
+    EXPECT_EQ(header.svs_version(), svs_get_version());
+    EXPECT_EQ(header.deleted_ids_size(), 0);
+    return;
+  }
   // 0xFFFFFFFF is kSvsVersionSlotsKept (vector_svs.cc).
   EXPECT_EQ(header.svs_version(), 0xFFFFFFFFu);
   EXPECT_NE(header.svs_version(), svs_get_version());
@@ -1909,6 +1920,67 @@ TEST_F(VectorSVSTest, RebuildsKeptSlotPayloadFromAnotherSvsVersion) {
   FakeSafeRDB rdb;
   data_model::SVSIndexHeader header = ValidHeaderFor(proto);
   header.set_slots_kept_svs_version(header.svs_version() + 1);
+  header.set_svs_version(0xFFFFFFFFu);  // kSvsVersionSlotsKept
+  header.set_has_index(true);
+  header.add_deleted_ids(1);
+  header.add_deleted_ids(2);
+  {
+    RDBChunkOutputStream out(&rdb);
+    VMSDK_EXPECT_OK(out.SaveString(header.SerializeAsString()));
+    VMSDK_EXPECT_OK(out.SaveString("kept-slot payload from another SVS"));
+    VMSDK_EXPECT_OK(out.Close());
+  }
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+  ExpectHashGetsForRecords(records);
+
+  auto loaded = VectorSVS<float>::LoadFromRDB(
+      &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
+      SupplementalContentChunkIter(&rdb), 0);
+  VMSDK_EXPECT_OK(loaded);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+  EXPECT_EQ(AsBase(*loaded)->GetLabelCount(), kNumVectors);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**loaded), 0u);
+  for (size_t i : {size_t{0}, kNumVectors / 2, kNumVectors - 1}) {
+    auto result = (*loaded)->Search(VectorToStr(vectors[i]), 1, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ((*result)[0].external_id, IndexToKey(i));
+  }
+  for (auto *record : records) {
+    ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
+// The source SVS pin can't read a payload that kept its slots, even from the
+// same SVS version number, so it rebuilds the index from the keyspace.
+TEST_F(VectorSVSTest, SourceBuildRebuildsKeptSlotPayload) {
+  if (SvsCApiPrebuilt()) {
+    GTEST_SKIP() << "the prebuilt C API reads payloads that kept their slots";
+  }
+  const size_t kNumVectors = 20;
+  auto vectors =
+      DeterministicallyGenerateVectors(kNumVectors, kDimensions, 5.0);
+  std::vector<ValkeyModuleString *> records(kNumVectors);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    records[i] = ValkeyModule_CreateString(
+        nullptr, (const char *)vectors[i].data(), kDimensions * sizeof(float));
+  }
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+
+  FakeSafeRDB rdb;
+  data_model::SVSIndexHeader header = ValidHeaderFor(proto);
+  header.set_slots_kept_svs_version(header.svs_version());
   header.set_svs_version(0xFFFFFFFFu);  // kSvsVersionSlotsKept
   header.set_has_index(true);
   header.add_deleted_ids(1);

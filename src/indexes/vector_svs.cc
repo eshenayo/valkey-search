@@ -247,6 +247,10 @@ static_assert(std::has_single_bit(kSvsBlockSizeBytes) &&
 // FINE_GRAIN backs the handle with SVS's concurrent index, so writers on one
 // index run in parallel.
 constexpr svs_sync_kind_t kSvsSyncKind = SVS_SYNC_KIND_FINE_GRAIN;
+// The prebuilt C API (SVS with #470) saves a FINE_GRAIN index's slots as they
+// are, deleted ones included. The source SVS pin consolidates and compacts on
+// save, and can't read a payload that kept its slots.
+constexpr bool kSvsSaveKeepsSlots = VALKEY_SEARCH_SVS_PREBUILT;
 
 // Reader or writer side of resize_mutex_ for a mutation, chosen at run time
 // (see VectorSVS::mutations_exclusive_). Annotated as a shared lock: the
@@ -1265,7 +1269,11 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     const bool slots_kept = header.svs_version() == kSvsVersionSlotsKept;
     const uint32_t saved_svs_version =
         slots_kept ? header.slots_kept_svs_version() : header.svs_version();
-    const bool svs_version_mismatch = saved_svs_version != current_svs_version;
+    // SVS reports the same version whether or not its save keeps slots, so a
+    // kept-slot payload also needs an SVS that can read it.
+    const bool svs_version_mismatch =
+        saved_svs_version != current_svs_version ||
+        (slots_kept && !kSvsSaveKeepsSlots);
 
     if (header.dimensionality() != vector_index_proto.dimension_count()) {
       return absl::InvalidArgumentError(absl::StrCat(
@@ -1299,6 +1307,11 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
             << "SVS_VAMANA index " << attribute_identifier
             << " was saved by a build that could not create its storage. "
                "Rebuilding it from the keyspace.";
+      } else if (saved_svs_version == current_svs_version) {
+        VMSDK_LOG(WARNING, nullptr)
+            << "SVS_VAMANA index " << attribute_identifier
+            << " was saved with its deleted slots kept, which this build's "
+               "SVS can't load. Rebuilding it from the keyspace.";
       } else {
         VMSDK_LOG(WARNING, nullptr)
             << "SVS_VAMANA index " << attribute_identifier
@@ -2227,9 +2240,10 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
   // index, so it must exclude searches. Safe in the fork child, where
   // suspended pools hold no locks.
   absl::WriterMutexLock lock(&resize_mutex_);
-  // A FINE_GRAIN save keeps deleted slots as they are; any other consolidates
-  // and compacts them.
+  // A FINE_GRAIN save by an SVS with #470 (the prebuilt C API) keeps deleted
+  // slots as they are; any other consolidates and compacts them.
   const bool keeps_deleted_slots =
+      kSvsSaveKeepsSlots &&
       !mutations_exclusive_.load(std::memory_order_acquire);
 
   // Deletes only mark SVS slots, so a handle can outlive its last live

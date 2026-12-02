@@ -478,8 +478,10 @@ class TestSvsSaveRestoreSq8(ValkeySearchTestCaseDebugMode):
 
 
 class TestSvsSaveRestoreDeletedSlots(ValkeySearchTestCaseDebugMode):
-    """Deleted slots survive a reload: SVS saves the slots as they are and the
-    RDB carries their ids, so the loaded index reports the same count, and
+    """With the prebuilt C API (SVS with #470), deleted slots survive a
+    reload: SVS saves the slots as they are and the RDB carries their ids, so
+    the loaded index reports the same count. The source SVS pin's save
+    consolidates them away, so the loaded index reports none. Either way,
     searches never return a deleted key."""
 
     NUM_VECTORS = 10
@@ -510,7 +512,10 @@ class TestSvsSaveRestoreDeletedSlots(ValkeySearchTestCaseDebugMode):
         live = self.NUM_VECTORS - len(self.DELETED)
         waiters.wait_for_equal(
             lambda: _v_index(client, index)["size"], live, timeout=30)
-        all_deleted_slots_counted()
+        if int(client.info("SEARCH").get("search_svs_c_api_prebuilt", 0)):
+            all_deleted_slots_counted()
+        else:
+            assert deleted_slots() == 0
         keys = _score_map(_knn(client, index, [1.0] + [0.0] * (DIM - 1),
                                self.NUM_VECTORS)).keys()
         assert len(keys) == live

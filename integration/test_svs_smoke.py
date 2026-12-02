@@ -260,7 +260,8 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
 
     def test_ft_info_reports_deleted_slots(self):
         """FT.INFO deleted_slots counts deleted vectors whose slots SVS
-        still holds; a SAVE keeps them."""
+        still holds. A SAVE keeps them with the prebuilt C API (SVS with
+        #470); the source SVS pin consolidates them away."""
         client: Valkey = self.server.get_new_client()
         self._create_default_index(client)
 
@@ -272,7 +273,8 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         client.delete("doc:2", "doc:5")
         assert deleted_slots() == 2
         client.execute_command("SAVE")
-        assert deleted_slots() == 2
+        prebuilt = int(client.info("SEARCH").get("search_svs_c_api_prebuilt", 0))
+        assert deleted_slots() == (2 if prebuilt else 0)
 
     def test_knn_returns_correct_neighbors_and_distances(self):
         """L2 distances are exact for a small deterministic axis-aligned set."""
