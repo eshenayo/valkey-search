@@ -112,6 +112,10 @@ constexpr uint32_t kSvsHeaderFormatVersion = 1;
 // SVSIndexHeader.svs_version of an index saved without storage, and so
 // without a payload. No SVS release has version 0.
 constexpr uint32_t kSvsVersionWithoutPayload = 0;
+// SVSIndexHeader.svs_version of a payload that kept its slots; the real
+// version is in slots_kept_svs_version. No SVS release has this version, so
+// readers that predate the field rebuild from the keyspace.
+constexpr uint32_t kSvsVersionSlotsKept = 0xFFFFFFFF;
 
 // Threadpool vtable. Searches and writes run SVS's parallel_for on the calling
 // thread: one search occupies one reader thread, as with HNSW, and
@@ -1258,8 +1262,10 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     // so it's skipped and the index is rebuilt from the keyspace once the
     // tracked keys are loaded (OnTrackedKeysLoaded).
     const uint32_t current_svs_version = svs_get_version();
-    const bool svs_version_mismatch =
-        header.svs_version() != current_svs_version;
+    const bool slots_kept = header.svs_version() == kSvsVersionSlotsKept;
+    const uint32_t saved_svs_version =
+        slots_kept ? header.slots_kept_svs_version() : header.svs_version();
+    const bool svs_version_mismatch = saved_svs_version != current_svs_version;
 
     if (header.dimensionality() != vector_index_proto.dimension_count()) {
       return absl::InvalidArgumentError(absl::StrCat(
@@ -1296,7 +1302,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
       } else {
         VMSDK_LOG(WARNING, nullptr)
             << "SVS_VAMANA index " << attribute_identifier
-            << " was saved with SVS version " << header.svs_version()
+            << " was saved with SVS version " << saved_svs_version
             << "; this build is SVS version " << current_svs_version
             << ". Rebuilding it from the keyspace.";
       }
@@ -1361,9 +1367,9 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     }
     instance->mutations_exclusive_.store(sync_kind == SVS_SYNC_KIND_NONE,
                                          std::memory_order_release);
-    // The FINE_GRAIN loader keeps the saved deleted slots; restore their ids
-    // so the consolidation trigger counts them.
-    if (sync_kind != SVS_SYNC_KIND_NONE) {
+    // A payload that kept its slots holds the saved deleted slots; restore
+    // their ids so the consolidation trigger counts them.
+    if (slots_kept) {
       absl::MutexLock map_lock(&instance->label_mutex_);
       instance->deleted_ids_.assign(header.deleted_ids().begin(),
                                     header.deleted_ids().end());
@@ -2260,6 +2266,10 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
     FillSvsVamanaProto(build_config_, header.mutable_build_config());
   }
   if (has_index && !unavailable && keeps_deleted_slots) {
+    // The payload is in SVS's slot-keeping format, which older SVS can't
+    // read; mark it so readers that predate the marker rebuild instead.
+    header.set_svs_version(kSvsVersionSlotsKept);
+    header.set_slots_kept_svs_version(svs_get_version());
     absl::ReaderMutexLock map_lock(&label_mutex_);
     header.mutable_deleted_ids()->Add(deleted_ids_.begin(), deleted_ids_.end());
   }
