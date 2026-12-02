@@ -121,7 +121,8 @@ For `SVS_VAMANA`, `capacity` is the field's `INITIAL_CAP` (10240 unless `FT.CREA
 - `compression_pending` (integer) `1` while the index is still uncompressed, `0` once it has converted, and for an LVQ or LeanVec field whose storage is unavailable. Only present for SQ8, LVQ and LeanVec.
 - `leanvec_dims` (integer) The number of dimensions LeanVec reduces each vector to: `REDUCE`, or its default. Only present for LeanVec.
 - `training_query_count` (integer) How many of its training vectors LeanVec learns its reduction from as queries (`TRAINING_QUERY_COUNT`, or its default, as capped); `0` means it uses PCA. Only present for LeanVec.
-- `memory_bytes` (integer) Bytes SVS holds for this field's graph, vector data and metadata. `0` before the first vector is added. SVS allocates in blocks sized by `INITIAL_CAP`, so the value grows in steps.
+- `memory_bytes` (integer) Bytes SVS holds for this field's graph, vector data and metadata. `0` before the first vector is added. SVS allocates in blocks sized by `INITIAL_CAP`, so the value grows in steps. `FT.INFO` doesn't wait for SVS: it reports the value from the last background refresh and requests another, so a change shows up a call later. While the index is being consolidated, converted or saved, the refresh is skipped and the earlier value stays.
+- `deleted_slots` (integer) Deleted vectors whose slots SVS still holds. Consolidation, which runs once they reach a quarter of the live vectors (at least 1024), and `SAVE` reclaim them; `BGSAVE` reclaims them only in the saved copy. SVS can't compact an index with no live vectors, so after every vector is deleted they stay counted until the next consolidation.
 
 ### Response when the PRIMARY option is specified.
 

@@ -258,6 +258,22 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         client.hset("doc:3", mapping={"v": _fp32([99.0, 99.0, 99.0, 99.0])})
         assert _v_index(client, "svs_idx")["size"] == 5
 
+    def test_ft_info_reports_deleted_slots(self):
+        """FT.INFO deleted_slots counts deleted vectors whose slots SVS
+        still holds; a SAVE consolidates them away."""
+        client: Valkey = self.server.get_new_client()
+        self._create_default_index(client)
+
+        def deleted_slots():
+            return _v_index(client, "svs_idx")["algorithm"]["deleted_slots"]
+
+        assert deleted_slots() == 0
+        self._populate(client, 5)
+        client.delete("doc:2", "doc:5")
+        assert deleted_slots() == 2
+        client.execute_command("SAVE")
+        assert deleted_slots() == 0
+
     def test_knn_returns_correct_neighbors_and_distances(self):
         """L2 distances are exact for a small deterministic axis-aligned set."""
         client: Valkey = self.server.get_new_client()
@@ -645,6 +661,7 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         allocator vtable is actually installed."""
         client: Valkey = self.server.get_new_client()
         baseline = _module_external_memory(client)
+        search_baseline = int(client.info("SEARCH")["search_used_memory_bytes"])
 
         self._create_default_index(client, "mem_idx")
         # 200 vectors is enough to force the SVS graph builder to
@@ -657,6 +674,13 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             f"after_ingest={after_ingest}); custom allocator vtable is "
             f"not being reached, or VM_IncrExternalMemory is unavailable"
         )
+        # INFO SEARCH used_memory_bytes counts the module's whole footprint,
+        # SVS's external memory included.
+        search_growth = (int(client.info("SEARCH")["search_used_memory_bytes"])
+                         - search_baseline)
+        assert search_growth >= after_ingest - baseline, (
+            f"search_used_memory_bytes grew {search_growth}, less than the "
+            f"{after_ingest - baseline} bytes of SVS external memory")
 
         client.execute_command("FT.DROPINDEX", "mem_idx")
         client.execute_command("FLUSHALL")
@@ -675,6 +699,16 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             f"{baseline}, after_ingest={after_ingest}, after_drop="
             f"{after_drop})"
         )
+        # The module's own total gives the freed SVS bytes back too. Other
+        # module memory only shrinks here (the keys are flushed), so allow
+        # a 10% slack for unrelated allocations.
+        search_after_drop = int(
+            client.info("SEARCH")["search_used_memory_bytes"])
+        search_freed = search_baseline + search_growth - search_after_drop
+        svs_freed = after_ingest - after_drop
+        assert search_freed >= 0.9 * svs_freed, (
+            f"search_used_memory_bytes dropped {search_freed} after DROPINDEX,"
+            f" less than the {svs_freed} bytes of SVS memory freed")
 
     def test_float16_input_stored_as_fp16(self):
         """TYPE FLOAT16 with COMPRESSION NONE stores FP16 inside SVS: its
@@ -1003,17 +1037,22 @@ class TestSVSVamanaDebugMode(ValkeySearchTestCaseDebugMode):
         )
         assert _v_index(client, index)["algorithm"]["memory_bytes"] == 0
 
+        def memory_bytes():
+            return _v_index(client, index)["algorithm"]["memory_bytes"]
+
         def add(start, n):
             for i in range(start, start + n):
                 client.hset(f"{prefix}{i}",
                             mapping={"v": _fp32([float(i + 1), 1.0, 0.0, 0.0])})
             waiters.wait_for_equal(
                 lambda: _v_index(client, index)["size"], start + n, timeout=30)
-            return _v_index(client, index)["algorithm"]["memory_bytes"]
 
-        small = add(0, 10)
-        assert small > 0
-        assert add(10, 1000) > small
+        # FT.INFO refreshes memory_bytes in the background, so poll it.
+        add(0, 10)
+        waiters.wait_for_true(lambda: memory_bytes() > 0, timeout=30)
+        small = memory_bytes()
+        add(10, 1000)
+        waiters.wait_for_true(lambda: memory_bytes() > small, timeout=30)
 
     def test_info_counts_svs_vector_field(self):
         """An SVS_VAMANA field is counted in number_of_vector_attributes and
