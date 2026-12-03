@@ -12,10 +12,10 @@ option(SVS_C_API_PREBUILT
        "Link the prebuilt SVS C API (LVQ/LeanVec) instead of compiling third_party/svs" OFF)
 # TODO: switch to a versioned release once one ships svs-c-api-no-omp.
 set(SVS_C_API_URL
-    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-11-10-pr468.tar.gz"
+    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-12-02-232.tar.gz"
     CACHE STRING "Prebuilt SVS C API tarball: a release URL or a local path")
 set(SVS_C_API_URL_HASH
-    "SHA256=a2d3e448c3c3d18ab81ba80ed4cc8d37eee4874b57a3b5d29fc6f2ccbbec7bc1"
+    "SHA256=123b64122a133f055ce542e5401bb24894439888790ef4fbb017995fe1e18faf"
     CACHE STRING "Hash of SVS_C_API_URL; empty skips verification")
 # Every SVS C API function the module calls; keep in sync with src/indexes.
 set(SVS_C_API_REQUIRED_ENTRY_POINTS
@@ -30,7 +30,7 @@ set(SVS_C_API_REQUIRED_ENTRY_POINTS
     svs_index_dynamic_consolidate svs_index_dynamic_delete_points
     svs_index_dynamic_get_sync_kind svs_index_dynamic_has_id svs_index_free
     svs_index_get_memory_breakdown svs_index_get_memory_usage
-    svs_index_get_size svs_index_load_stream_dynamic svs_index_reconstruct
+    svs_index_get_size svs_index_load_stream_dynamic_ex svs_index_reconstruct
     svs_index_save_stream svs_index_search_topk svs_leanvec_training_data_build
     svs_leanvec_training_data_free svs_logger_create_custom svs_logger_free
     svs_logger_set_level svs_search_params_create_vamana svs_search_params_free
@@ -117,6 +117,7 @@ else()
       ${SVS_C_API_DIR}/src/svs_c.cpp
       ${SVS_C_API_DIR}/src/dispatcher_vamana.cpp
       ${SVS_C_API_DIR}/src/dispatcher_dynamic_vamana.cpp
+      ${SVS_C_API_DIR}/src/dispatcher_concurrent_vamana.cpp
       ${SVS_C_API_DIR}/src/index_builder.cpp
       ${SVS_C_API_DIR}/src/index_vamana.cpp
       ${SVS_C_API_DIR}/src/leanvec_training_data.cpp
@@ -127,6 +128,10 @@ else()
       ${CMAKE_CURRENT_BINARY_DIR}/svs-c-api-build/include)
   target_include_directories(svs_c_api_static PRIVATE ${SVS_C_API_DIR}/src)
   target_compile_options(svs_c_api_static PRIVATE -fvisibility=hidden)
+  # SVS's concurrent index uses std::atomic_thread_fence (seqlock), which GCC
+  # flags under -fsanitize=thread; keep it a warning, not an error.
+  target_compile_options(svs_c_api_static
+                         PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-error=tsan>)
   # Built without OpenMP: threading comes from the module through the C API's
   # threadpool vtable, so libgomp must not enter DT_NEEDED (ci/check_svs_link.sh).
   get_target_property(_svs_c_api_opts svs_c_api_static COMPILE_OPTIONS)
