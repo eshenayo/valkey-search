@@ -1588,9 +1588,9 @@ TEST_F(VectorSVSTest, RestoredIndexConsolidatesInTheBackground) {
   for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
 }
 
-// Each delete adds its id to the deleted set; a save consolidates the index in
-// SVS, so it empties the set.
-TEST_F(VectorSVSTest, DeletedIdsAreTrackedUntilSave) {
+// Each delete adds its id to the deleted set. A FINE_GRAIN save keeps the
+// deleted slots, so it keeps the set too.
+TEST_F(VectorSVSTest, DeletedIdsSurviveSave) {
   const size_t kKeys = 10;
   const size_t kDeletes = 4;
   auto index = VectorSVS<float>::Create(
@@ -1612,7 +1612,7 @@ TEST_F(VectorSVSTest, DeletedIdsAreTrackedUntilSave) {
 
   FakeSafeRDB rdb;
   VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), kDeletes);
 }
 
 // -- Per-field footprint
@@ -1683,13 +1683,10 @@ TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
   EXPECT_TRUE(result->empty());
 }
 
-// A loaded index holds no deleted slots: SVS's save consolidates and
-// compacts, so the deleted-id list correctly starts empty after a load. Fewer
-// deletes than the consolidation trigger leave the saved index's slots
-// allocated; the loaded one has room for the live vectors only. If SVS ever
-// saves deleted slots as-is, the list must be persisted or rebuilt at load,
-// and this test fails.
-TEST_F(VectorSVSTest, LoadedIndexHoldsNoDeletedSlots) {
+// SVS saves a FINE_GRAIN index's slots as they are, deleted ones included,
+// and the header carries their ids, so a loaded index keeps the same deleted
+// slots and counts them toward the next consolidation, which reclaims them.
+TEST_F(VectorSVSTest, LoadedIndexKeepsDeletedSlots) {
   constexpr int kDim = 128;  // 512-byte vectors: 128 per 64 KiB block
   const size_t kKeys = 2000;
   const size_t kDeletes = 1000;  // below the 1024 consolidation trigger
@@ -1700,6 +1697,7 @@ TEST_F(VectorSVSTest, LoadedIndexHoldsNoDeletedSlots) {
                                         attribute_data_type, 0);
   VMSDK_EXPECT_OK(index);
   auto vectors = DeterministicallyGenerateVectors(kKeys, kDim, 5.0);
+  std::vector<ValkeyModuleString *> records;
   for (size_t i = 0; i < kKeys; ++i) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
@@ -1708,18 +1706,44 @@ TEST_F(VectorSVSTest, LoadedIndexHoldsNoDeletedSlots) {
     VMSDK_EXPECT_OK(
         (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
   }
+  // Indexed by key number, as ExpectHashGetsForRecords looks them up.
+  for (size_t i = 0; i < kKeys; ++i) {
+    records.push_back(ValkeyModule_CreateString(
+        nullptr, (const char *)vectors[i].data(), kDim * sizeof(float)));
+  }
   ASSERT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), kDeletes);
   const size_t saved_bytes = SvsDataBytes(**index);
 
   FakeSafeRDB rdb;
   VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+  ExpectHashGetsForRecords(records);
   auto loaded = VectorSVS<float>::LoadFromRDB(
       &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
       SupplementalContentChunkIter(&rdb), 0);
   VMSDK_EXPECT_OK(loaded);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**loaded), kDeletes);
+  EXPECT_EQ(SvsDataBytes(**loaded), saved_bytes)
+      << "the loaded index should keep the saved slots";
+  auto deleted = (*loaded)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(deleted);
+  ASSERT_EQ(deleted->size(), 1u);
+  EXPECT_NE((*deleted)[0].external_id, IndexToKey(0))
+      << "a deleted vector came back after the load";
+
+  // 24 more deletes reach the trigger, which reclaims all of them.
+  for (size_t i = kDeletes; i < kDeletes + 24; ++i) {
+    VMSDK_EXPECT_OK(
+        (*loaded)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  VectorSVSTestPeer::WaitForConsolidation(**loaded);
   EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**loaded), 0u);
   EXPECT_LT(SvsDataBytes(**loaded), saved_bytes * 3 / 4)
-      << "the loaded index kept the deleted slots";
+      << "consolidation after the load didn't reclaim the deleted slots";
+  for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
 }
 
 // INITIAL_CAP sizes SVS's allocation block, so a small index no longer
@@ -1801,6 +1825,102 @@ TEST_F(VectorSVSTest, RebuildsFromKeyspaceOnSvsVersionMismatch) {
     EXPECT_EQ((*result)[0].external_id, IndexToKey(i));
   }
 
+  for (auto *record : records) {
+    ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
+// A save that keeps SVS's slot state (deleted slots included) writes a
+// payload older SVS can't read, so its header carries a version no SVS
+// release has, with the real one beside it: a reader that predates the
+// marker sees an SVS version mismatch and rebuilds from the keyspace.
+TEST_F(VectorSVSTest, KeptSlotPayloadIsMarkedForOlderReaders) {
+  const size_t kKeys = 20;
+  const size_t kDeletes = 3;
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  for (size_t i = 0; i < kDeletes; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  FakeSafeRDB rdb;
+  VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+  SupplementalContentChunkIter in(&rdb);
+  ASSERT_TRUE(in.HasNext());
+  auto chunk = in.Next();
+  ASSERT_TRUE(chunk.ok());
+  data_model::SVSIndexHeader header;
+  ASSERT_TRUE(header.ParseFromString((*chunk)->binary_content()));
+  // 0xFFFFFFFF is kSvsVersionSlotsKept (vector_svs.cc).
+  EXPECT_EQ(header.svs_version(), 0xFFFFFFFFu);
+  EXPECT_NE(header.svs_version(), svs_get_version());
+  EXPECT_EQ(header.slots_kept_svs_version(), svs_get_version());
+  EXPECT_EQ(static_cast<size_t>(header.deleted_ids_size()), kDeletes);
+}
+
+// A kept-slot payload written by another SVS version is rebuilt from the
+// keyspace like any other SVS version mismatch, and its deleted ids are not
+// restored.
+TEST_F(VectorSVSTest, RebuildsKeptSlotPayloadFromAnotherSvsVersion) {
+  const size_t kNumVectors = 20;
+  auto vectors =
+      DeterministicallyGenerateVectors(kNumVectors, kDimensions, 5.0);
+  std::vector<ValkeyModuleString *> records(kNumVectors);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    records[i] = ValkeyModule_CreateString(
+        nullptr, (const char *)vectors[i].data(), kDimensions * sizeof(float));
+  }
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+
+  FakeSafeRDB rdb;
+  data_model::SVSIndexHeader header = ValidHeaderFor(proto);
+  header.set_slots_kept_svs_version(header.svs_version() + 1);
+  header.set_svs_version(0xFFFFFFFFu);  // kSvsVersionSlotsKept
+  header.set_has_index(true);
+  header.add_deleted_ids(1);
+  header.add_deleted_ids(2);
+  {
+    RDBChunkOutputStream out(&rdb);
+    VMSDK_EXPECT_OK(out.SaveString(header.SerializeAsString()));
+    VMSDK_EXPECT_OK(out.SaveString("kept-slot payload from another SVS"));
+    VMSDK_EXPECT_OK(out.Close());
+  }
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+  ExpectHashGetsForRecords(records);
+
+  auto loaded = VectorSVS<float>::LoadFromRDB(
+      &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
+      SupplementalContentChunkIter(&rdb), 0);
+  VMSDK_EXPECT_OK(loaded);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+  EXPECT_EQ(AsBase(*loaded)->GetLabelCount(), kNumVectors);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**loaded), 0u);
+  for (size_t i : {size_t{0}, kNumVectors / 2, kNumVectors - 1}) {
+    auto result = (*loaded)->Search(VectorToStr(vectors[i]), 1, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ((*result)[0].external_id, IndexToKey(i));
+  }
   for (auto *record : records) {
     ValkeyModule_FreeString(nullptr, record);
   }
