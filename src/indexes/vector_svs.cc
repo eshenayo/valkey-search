@@ -238,6 +238,16 @@ constexpr size_t kSvsBlockSizeBytes = 16 * 1024 * 1024;
 // least kConsolidateMinDeleted, so the full-graph pass is amortized.
 constexpr size_t kConsolidateMinDeleted = 1024;
 constexpr size_t kConsolidateLiveDivisor = 4;
+// Test-only (benchmark branch): SVS_TEST_CONSOLIDATE_PERCENT overrides the
+// trigger's share of live vectors (default 25).
+size_t ConsolidatePercent() {
+  static const size_t pct = [] {
+    const char* v = std::getenv("SVS_TEST_CONSOLIDATE_PERCENT");
+    const long n = v == nullptr ? 25 : std::strtol(v, nullptr, 10);
+    return static_cast<size_t>(n > 0 ? n : 25);
+  }();
+  return pct;
+}
 // svs_index_build_dynamic_ex rejects a block size that is not a power of two,
 // while the stream load rounds one down silently; keep the two paths agreeing.
 static_assert(std::has_single_bit(kSvsBlockSizeBytes) &&
@@ -1952,7 +1962,7 @@ void VectorSVS<T>::MaybeConsolidate() {
     // (ResetIfEmptied) instead of holding the deleted slots.
     return deleted_ids_.size() >=
                std::max(kConsolidateMinDeleted,
-                        label_to_record_.size() / kConsolidateLiveDivisor) ||
+                        label_to_record_.size() * ConsolidatePercent() / 100) ||
            (label_to_record_.empty() && !deleted_ids_.empty());
   };
   if (!due()) return;
