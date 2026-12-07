@@ -38,7 +38,11 @@ BASE=intel-svs-vamana-submodule-leanvec-lvq
 grep -q '^vendor_id.*GenuineIntel' /proc/cpuinfo || die "this machine's CPU isn't Intel"
 read -r HEAD_SHA PR_BASE < <(gh pr view "${PR}" -R "${REPO}" --json headRefOid,baseRefName \
   --jq '"\(.headRefOid) \(.baseRefName)"')
-[[ ${PR_BASE} == "${BASE}" ]] || die "PR #${PR} targets ${PR_BASE}, not ${BASE}"
+# The PR targets the LVQ / LeanVec branch, or another PR's branch built on it
+# (a stacked PR): either way its base carries the SVS workflow.
+[[ ${PR_BASE} == "${BASE}" ]] ||
+  gh api "repos/${REPO}/contents/.github/workflows/svs.yml?ref=${PR_BASE}" --silent 2>/dev/null ||
+  die "PR #${PR} targets ${PR_BASE}, which isn't ${BASE} or a branch built on it"
 [[ $(git rev-parse HEAD) == "${HEAD_SHA}" ]] ||
   die "check out PR #${PR}'s head commit ${HEAD_SHA} first (gh pr checkout ${PR})"
 # Untracked files count too (the run would collect an untracked test); only
