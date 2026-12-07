@@ -7,9 +7,11 @@ name: SVS
 # on an Intel machine.
 
 on:
+  # No base-branch filter: a pull_request run uses the workflow from the PR's
+  # merge result, and this file exists only on the LVQ / LeanVec branch and the
+  # branches built on it. So PRs into that branch, and PRs stacked on another
+  # PR there, run the lanes; PRs into main or the submodule branch don't.
   pull_request:
-    branches:
-      - intel-svs-vamana-submodule-leanvec-lvq
     # Docs-only PRs don't run the lanes, so they get no svs-prebuilt/intel
     # status.
     paths-ignore:
