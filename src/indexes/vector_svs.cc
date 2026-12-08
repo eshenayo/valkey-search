@@ -248,6 +248,22 @@ size_t ConsolidatePercent() {
   }();
   return pct;
 }
+// Test-only (benchmark branch, not for merge): SVS_TEST_CONSOLIDATE_COUNT
+// replaces the trigger with a fixed number of deleted ids; SVS_TEST_INLINE_REPAIR=1
+// completes each two-stage deletion right away instead of queuing it.
+size_t TestEnvCount(const char* name) {
+  const char* v = std::getenv(name);
+  const long n = v == nullptr ? 0 : std::strtol(v, nullptr, 10);
+  return static_cast<size_t>(n > 0 ? n : 0);
+}
+size_t ConsolidateCount() {
+  static const size_t count = TestEnvCount("SVS_TEST_CONSOLIDATE_COUNT");
+  return count;
+}
+bool InlineRepair() {
+  static const bool inline_repair = TestEnvCount("SVS_TEST_INLINE_REPAIR") > 0;
+  return inline_repair;
+}
 // svs_index_build_dynamic_ex rejects a block size that is not a power of two,
 // while the stream load rounds one down silently; keep the two paths agreeing.
 static_assert(std::has_single_bit(kSvsBlockSizeBytes) &&
@@ -1853,6 +1869,7 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
                                            /*num_vectors=*/1, deleted, err);
   }
   const size_t id = internal_id;
+  absl::ReleasableMutexLock call_lock(&svs_delete_call_mutex_);
   svs_task_h task =
       svs_task_create_points_deletion(svs_index_, &id, 1, deleted, err);
   if (task == nullptr) return false;
@@ -1860,6 +1877,13 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
     svs_task_drop(task);
     return true;
   }
+  if (InlineRepair()) {
+    ScopedSvsError repair_err;
+    if (!svs_task_complete(task, repair_err.get())) svs_task_drop(task);
+    ++repairs_run_;
+    return true;
+  }
+  call_lock.Release();
   {
     absl::MutexLock lock(&repair_mutex_);
     pending_repairs_.push_back(task);
@@ -1896,6 +1920,7 @@ void VectorSVS<T>::DrainRepairs() {
   if (!batch.empty()) {
     absl::ReaderMutexLock lock(&resize_mutex_);
     for (svs_task_h task : batch) {
+      absl::MutexLock call_lock(&svs_delete_call_mutex_);
       if (!run || compacting_.load()) {
         // The next compaction consolidates the slot anyway.
         svs_task_drop(task);
@@ -1950,6 +1975,7 @@ void VectorSVS<T>::ScheduleRepairsIfPending() {
 template <typename T>
 void VectorSVS<T>::FreePendingRepairs() {
   absl::MutexLock lock(&repair_mutex_);
+  absl::MutexLock call_lock(&svs_delete_call_mutex_);
   for (svs_task_h task : pending_repairs_) svs_task_drop(task);
   pending_repairs_.clear();
 }
@@ -1960,6 +1986,9 @@ void VectorSVS<T>::MaybeConsolidate() {
     absl::ReaderMutexLock map_lock(&label_mutex_);
     // An index that deletes have emptied is due at once, so it is reset
     // (ResetIfEmptied) instead of holding the deleted slots.
+    if (ConsolidateCount() > 0 && !label_to_record_.empty()) {
+      return deleted_ids_.size() >= ConsolidateCount();
+    }
     return deleted_ids_.size() >=
                std::max(kConsolidateMinDeleted,
                         label_to_record_.size() * ConsolidatePercent() / 100) ||
