@@ -1869,7 +1869,6 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
                                            /*num_vectors=*/1, deleted, err);
   }
   const size_t id = internal_id;
-  absl::ReleasableMutexLock call_lock(&svs_delete_call_mutex_);
   svs_task_h task =
       svs_task_create_points_deletion(svs_index_, &id, 1, deleted, err);
   if (task == nullptr) return false;
@@ -1883,7 +1882,6 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
     ++repairs_run_;
     return true;
   }
-  call_lock.Release();
   {
     absl::MutexLock lock(&repair_mutex_);
     pending_repairs_.push_back(task);
@@ -1920,7 +1918,6 @@ void VectorSVS<T>::DrainRepairs() {
   if (!batch.empty()) {
     absl::ReaderMutexLock lock(&resize_mutex_);
     for (svs_task_h task : batch) {
-      absl::MutexLock call_lock(&svs_delete_call_mutex_);
       if (!run || compacting_.load()) {
         // The next compaction consolidates the slot anyway.
         svs_task_drop(task);
@@ -1975,7 +1972,6 @@ void VectorSVS<T>::ScheduleRepairsIfPending() {
 template <typename T>
 void VectorSVS<T>::FreePendingRepairs() {
   absl::MutexLock lock(&repair_mutex_);
-  absl::MutexLock call_lock(&svs_delete_call_mutex_);
   for (svs_task_h task : pending_repairs_) svs_task_drop(task);
   pending_repairs_.clear();
 }

@@ -378,9 +378,6 @@ class VectorSVS : public VectorType<T>,
   std::atomic<bool> compacting_{false};
   // Repairs run since the last pass, for its log line.
   std::atomic<uint64_t> repairs_run_{0};
-  // Benchmark workaround for SVS #510: one two-stage deletion call
-  // (create, complete or drop) at a time per index.
-  absl::Mutex svs_delete_call_mutex_;
   mutable std::atomic<size_t> memory_bytes_{0};
   mutable std::atomic<bool> memory_refresh_pending_{false};
   // Set by LoadFromRDB when the saved SVS payload was skipped; consumed by
