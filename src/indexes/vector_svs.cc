@@ -1892,10 +1892,21 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
 
 namespace {
 // Repairs one drain runs per turn before requeuing itself.
-constexpr size_t kRepairsPerTurn = 256;
+// Test-only (benchmark branch): SVS_TEST_REPAIRS_PER_TURN and
+// SVS_TEST_MAX_DRAINS override the turn size (256) and the drain cap.
+size_t RepairsPerTurn() {
+  static const size_t n = [] {
+    const size_t v = TestEnvCount("SVS_TEST_REPAIRS_PER_TURN");
+    return v > 0 ? v : size_t{256};
+  }();
+  return n;
+}
 // Drains per index at once: the whole maintenance budget. Each drain requeues
 // itself after a turn, so writes still interleave with them on the pool.
-size_t MaxRepairDrains() { return SvsMaintenanceThreads::Limit(); }
+size_t MaxRepairDrains() {
+  static const size_t cap = TestEnvCount("SVS_TEST_MAX_DRAINS");
+  return cap > 0 ? cap : SvsMaintenanceThreads::Limit();
+}
 }  // namespace
 
 template <typename T>
@@ -1910,7 +1921,7 @@ void VectorSVS<T>::DrainRepairs() {
   std::vector<svs_task_h> batch;
   {
     absl::MutexLock lock(&repair_mutex_);
-    const size_t n = std::min(kRepairsPerTurn, pending_repairs_.size());
+    const size_t n = std::min(RepairsPerTurn(), pending_repairs_.size());
     batch.assign(pending_repairs_.end() - n, pending_repairs_.end());
     pending_repairs_.resize(pending_repairs_.size() - n);
   }
@@ -1951,7 +1962,7 @@ void VectorSVS<T>::ScheduleRepairsIfPending() {
     }
     // One drain per kRepairsPerTurn pending repairs, up to the limit.
     const size_t wanted = std::min(
-        MaxRepairDrains(), (pending + kRepairsPerTurn - 1) / kRepairsPerTurn);
+        MaxRepairDrains(), (pending + RepairsPerTurn() - 1) / RepairsPerTurn());
     size_t active = active_drains_.load();
     if (active >= wanted) return;
     if (!active_drains_.compare_exchange_weak(active, active + 1)) continue;
