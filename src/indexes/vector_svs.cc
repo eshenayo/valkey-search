@@ -223,10 +223,11 @@ constexpr size_t kSvsAllocatorHugePageSize = 2 * 1024 * 1024;
 constexpr size_t kSvsMinBlockSizeBytes = 64 * 1024;
 constexpr size_t kSvsBlockSizeBytes = 16 * 1024 * 1024;
 
-// Consolidate once deleted slots reach a quarter of the live entries, and at
-// least kConsolidateMinDeleted, so the full-graph pass is amortized.
-constexpr size_t kConsolidateMinDeleted = 1024;
-constexpr size_t kConsolidateLiveDivisor = 4;
+// Compact once this many deleted slots are pending, whatever the index size.
+// With background repairs, a larger batch lengthens every compaction (which
+// blocks the index) without raising throughput, and a smaller one pays a
+// fixed per-pass cost more often.
+constexpr size_t kConsolidateDeleted = 1024;
 // svs_index_build_dynamic_ex rejects a block size that is not a power of two,
 // while the stream load rounds one down silently; keep the two paths agreeing.
 static_assert(std::has_single_bit(kSvsBlockSizeBytes) &&
@@ -1447,8 +1448,10 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
 }
 
 namespace {
-// Repairs one drain runs per turn before requeuing itself.
-constexpr size_t kRepairsPerTurn = 256;
+// Repairs one drain runs per turn before requeuing itself. Small turns spread
+// a trigger's worth of repairs over many drains, so most deletes are repaired
+// before compaction starts and compaction has less left to consolidate.
+constexpr size_t kRepairsPerTurn = 16;
 // Drains per index at once: the whole maintenance budget. Each drain requeues
 // itself after a turn, so writes still interleave with them on the pool.
 size_t MaxRepairDrains() { return SvsMaintenanceThreads::Limit(); }
@@ -1538,9 +1541,7 @@ void VectorSVS<T>::MaybeConsolidate() {
     absl::ReaderMutexLock map_lock(&label_mutex_);
     // An index that deletes have emptied is due at once, so it is reset
     // (ResetIfEmptied) instead of holding the deleted slots.
-    return deleted_ids_.size() >=
-               std::max(kConsolidateMinDeleted,
-                        label_to_record_.size() / kConsolidateLiveDivisor) ||
+    return deleted_ids_.size() >= kConsolidateDeleted ||
            (label_to_record_.empty() && !deleted_ids_.empty());
   };
   if (!due()) return;

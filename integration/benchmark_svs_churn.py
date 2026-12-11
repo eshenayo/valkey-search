@@ -132,16 +132,15 @@ def settled_memory(client, timeout: float) -> int:
 
     FT.INFO returns the last background refresh of memory_bytes and requests
     another, and the refresh is skipped while maintenance runs. So first wait
-    until deleted_slots is below the trigger (a quarter of the live vectors,
-    at least 1024, as in vector_svs.cc), which a running pass keeps it above
+    until deleted_slots is below the trigger (1024, as in vector_svs.cc),
+    which a running pass keeps it above
     until its compaction ends (if the live count hasn't grown since it
     started), then until two reads in a row agree.
     """
     start = time.perf_counter()
     while True:
         index = index_info(client).attributes[0]["index"]
-        due = index["algorithm"].get("deleted_slots", 0) >= max(
-            1024, index["size"] // 4)
+        due = index["algorithm"].get("deleted_slots", 0) >= 1024
         if not due:
             first = index["algorithm"]["memory_bytes"]
             time.sleep(0.2)
