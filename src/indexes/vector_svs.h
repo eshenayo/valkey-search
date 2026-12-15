@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -52,6 +53,19 @@ struct svs_threadpool_interface;
 namespace valkey_search::indexes {
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// Compact once this many deleted slots are pending, whatever the index size.
+// With background repairs, a larger batch lengthens every compaction (which
+// blocks the index) without raising throughput, and a smaller one pays a
+// fixed per-pass cost more often.
+inline constexpr size_t kConsolidateDeleted = 1024;
+// At most this many deletes wait in SVS for a compaction (FINE_GRAIN); later
+// ones wait in unsent_deletes_ until a pass has reclaimed the earlier ones.
+// SVS's compaction takes every deleted slot, and a pass's cost grows faster
+// than the number of them when a large share of the graph is deleted at once
+// (a key expiry wave, a bulk delete), so metering the deletes keeps each pass
+// at the cost of a trigger's worth of scattered deletes.
+inline constexpr size_t kSvsDeletesPerPass = kConsolidateDeleted;
+
 // Threadpool vtable installed on every SVS builder: parallel_for runs on the
 // calling thread, or across SvsMaintenanceThreads' width inside background
 // maintenance. Exposed for the unit tests.
@@ -152,6 +166,9 @@ class VectorSVS : public VectorType<T>,
   using VectorType<T>::Init;
 
  public:
+  // True if `id` was deleted but not yet passed to SVS, so SVS still returns
+  // it and searches must skip it.
+  bool IsUnsentDelete(uint64_t id) const ABSL_LOCKS_EXCLUDED(label_mutex_);
   static absl::StatusOr<std::shared_ptr<VectorSVS<T>>> Create(
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,
@@ -272,6 +289,9 @@ class VectorSVS : public VectorType<T>,
   bool DeleteFromSvs(uint64_t internal_id, size_t *deleted, svs_error_h err)
       ABSL_SHARED_LOCKS_REQUIRED(resize_mutex_)
           ABSL_LOCKS_EXCLUDED(repair_mutex_);
+  // Passes queued deletes to SVS while fewer than kSvsDeletesPerPass deleted
+  // slots wait for compaction (FINE_GRAIN only).
+  void SendUnsentDeletes() ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_);
   // Runs and frees the queued repairs on the writer pool, under the reader
   // side of resize_mutex_.
   void DrainRepairs() ABSL_LOCKS_EXCLUDED(resize_mutex_, repair_mutex_);
@@ -354,6 +374,16 @@ class VectorSVS : public VectorType<T>,
   // consolidation can leave an extra entry, so it may over-count, never
   // under-count.
   mutable std::vector<uint64_t> deleted_ids_ ABSL_GUARDED_BY(label_mutex_);
+  // Deletes not yet passed to SVS (FINE_GRAIN only), oldest first. A
+  // compaction takes every slot deleted in SVS, and its cost grows faster
+  // than the number of them when many are deleted at once, so a delete waits
+  // here while kSvsDeletesPerPass deleted slots already wait for compaction;
+  // each pass then sends the next batch. The key is already gone from
+  // label_to_record_, and searches skip the id (IsUnsentDelete).
+  std::deque<uint64_t> unsent_deletes_ ABSL_GUARDED_BY(label_mutex_);
+  absl::flat_hash_set<uint64_t> unsent_ids_ ABSL_GUARDED_BY(label_mutex_);
+  // unsent_ids_.size(), read by searches without the lock.
+  std::atomic<size_t> unsent_count_{0};
 
   friend class VectorSVSTestPeer;
 };

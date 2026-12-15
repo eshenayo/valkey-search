@@ -236,11 +236,6 @@ uint64_t RecordHash(const VectorRecord& record, size_t bytes) {
   return hash;
 }
 
-// Compact once this many deleted slots are pending, whatever the index size.
-// With background repairs, a larger batch lengthens every compaction (which
-// blocks the index) without raising throughput, and a smaller one pays a
-// fixed per-pass cost more often.
-constexpr size_t kConsolidateDeleted = 1024;
 // Below this many live vectors, deletes skip SVS's per-delete repair and leave
 // the slot for compaction, which consolidates the whole graph. On a graph of a
 // few dozen vectors, the repairs followed by a compaction can leave a live
@@ -521,6 +516,23 @@ extern "C" bool SvsFilterIsMember(void* self, size_t id) {
   auto* functor = static_cast<hnswlib::BaseFilterFunctor*>(self);
   return functor->operator()(static_cast<hnswlib::labeltype>(id));
 }
+// Skips ids deleted from the keyspace but not yet passed to SVS, then applies
+// the caller's filter, if any.
+template <typename Index>
+class SkipUnsentDeletes : public hnswlib::BaseFilterFunctor {
+ public:
+  SkipUnsentDeletes(const Index* index, hnswlib::BaseFilterFunctor* inner)
+      : index_(index), inner_(inner) {}
+  bool operator()(hnswlib::labeltype id) override {
+    if (index_->IsUnsentDelete(id)) return false;
+    return inner_ == nullptr || (*inner_)(id);
+  }
+
+ private:
+  const Index* index_;
+  hnswlib::BaseFilterFunctor* inner_;
+};
+
 extern "C" float SvsFilterRate(void* /*self*/) {
   // Return 0.0 to signal "no estimate". SVS's adaptive batch iterator
   // takes an empty-return early-exit when the observed hit rate is
@@ -1022,10 +1034,21 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
                                          std::memory_order_release);
     // A payload that kept its slots holds the saved deleted slots; restore
     // their ids so the consolidation trigger counts them.
-    if (slots_kept) {
+    {
       absl::MutexLock map_lock(&instance->label_mutex_);
-      instance->deleted_ids_.assign(header.deleted_ids().begin(),
-                                    header.deleted_ids().end());
+      if (slots_kept) {
+        instance->deleted_ids_.assign(header.deleted_ids().begin(),
+                                      header.deleted_ids().end());
+      }
+      // The payload holds these as live vectors; OnTrackedKeysLoaded passes
+      // them to SVS.
+      for (uint64_t id : header.unsent_delete_ids()) {
+        if (instance->unsent_ids_.insert(id).second) {
+          instance->unsent_deletes_.push_back(id);
+        }
+      }
+      instance->unsent_count_.store(instance->unsent_ids_.size(),
+                                    std::memory_order_release);
     }
 
     // Terminator invariant (design.md): consumed_sentinel() implies AtEnd();
@@ -1163,6 +1186,13 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
     return SvsErrorToStatus(err.get(), "search_params_create_vamana");
   }
 
+  // While deletes wait to be passed to SVS, SVS still returns their ids, so
+  // the search skips them and SVS fills k from the vectors that remain.
+  std::optional<SkipUnsentDeletes<VectorSVS<T>>> skip_unsent;
+  if (unsent_count_.load(std::memory_order_acquire) > 0) {
+    skip_unsent.emplace(this, filter);
+    filter = &*skip_unsent;
+  }
   svs_id_filter_t filter_iface{&kSvsFilterOps, filter};
   svs_id_filter_i filter_arg = filter ? &filter_iface : nullptr;
 
@@ -1385,12 +1415,27 @@ absl::Status VectorSVS<T>::AddRecordImpl(uint64_t internal_id,
 template <typename T>
 absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  bool deferred = false;
   {
-    absl::ReaderMutexLock map_lock(&label_mutex_);
+    absl::MutexLock map_lock(&label_mutex_);
     if (!label_to_record_.contains(internal_id)) {
       return absl::NotFoundError(
           absl::StrCat("SVS internal_id not found: ", internal_id));
     }
+    // A trigger's worth of deletes already waits in SVS for compaction: keep
+    // this one until a pass reclaims them (kSvsDeletesPerPass).
+    if (!mutations_exclusive_.load(std::memory_order_acquire) &&
+        deleted_ids_.size() >= kSvsDeletesPerPass) {
+      label_to_record_.erase(internal_id);
+      unsent_deletes_.push_back(internal_id);
+      unsent_ids_.insert(internal_id);
+      unsent_count_.store(unsent_ids_.size(), std::memory_order_release);
+      deferred = true;
+    }
+  }
+  if (deferred) {
+    MaybeConsolidate();
+    return absl::OkStatus();
   }
   absl::Status svs_status = absl::OkStatus();
   size_t deleted = 0;
@@ -1536,11 +1581,17 @@ void VectorSVS<T>::ResetIfEmptied() {
   // take resize_mutex_ shared, so none is inside SVS now; one that already
   // added to SVS shows up as a live entry, and one still to come builds a new
   // handle.
-  if (svs_index_ == nullptr || HasLiveEntries(svs_index_)) return;
+  if (svs_index_ == nullptr) return;
+  // Deletes not yet passed to SVS are still live there.
+  const bool live_in_svs = HasLiveEntries(svs_index_);
   {
     absl::MutexLock map_lock(&label_mutex_);
     if (!label_to_record_.empty()) return;
+    if (live_in_svs && unsent_ids_.empty()) return;
     deleted_ids_.clear();
+    unsent_deletes_.clear();
+    unsent_ids_.clear();
+    unsent_count_.store(0, std::memory_order_release);
   }
   // Queued repairs keep the old handle alive; they are no-ops now.
   FreePendingRepairs();
@@ -1552,6 +1603,63 @@ void VectorSVS<T>::ResetIfEmptied() {
   mutations_exclusive_.store(false, std::memory_order_release);
   compression_pending_.store(build_config_.training_threshold > 0,
                              std::memory_order_release);
+}
+
+template <typename T>
+bool VectorSVS<T>::IsUnsentDelete(uint64_t id) const {
+  absl::ReaderMutexLock map_lock(&label_mutex_);
+  return unsent_ids_.contains(id);
+}
+
+template <typename T>
+void VectorSVS<T>::SendUnsentDeletes() {
+  if (unsent_count_.load(std::memory_order_acquire) == 0) return;
+  // Held across the SVS deletes and the bookkeeping below, so ResetIfEmptied
+  // (writer side) can't free the handle in between.
+  const bool exclusive = mutations_exclusive_.load(std::memory_order_acquire);
+  SvsMutationLock lock(&resize_mutex_, exclusive);
+  std::vector<uint64_t> batch;
+  {
+    absl::MutexLock map_lock(&label_mutex_);
+    // An index that compacts inline (exclusive) takes them all at once; it
+    // only has some after loading a save from a FINE_GRAIN index.
+    const size_t room = exclusive ? unsent_deletes_.size()
+                        : deleted_ids_.size() >= kSvsDeletesPerPass
+                            ? 0
+                            : kSvsDeletesPerPass - deleted_ids_.size();
+    const size_t n = std::min(room, unsent_deletes_.size());
+    batch.assign(unsent_deletes_.begin(), unsent_deletes_.begin() + n);
+    unsent_deletes_.erase(unsent_deletes_.begin(), unsent_deletes_.begin() + n);
+  }
+  if (batch.empty()) return;
+  std::vector<uint64_t> sent;
+  std::vector<uint64_t> failed;
+  sent.reserve(batch.size());
+  if (svs_index_ != nullptr) {
+    for (uint64_t id : batch) {
+      ScopedSvsError err;
+      size_t deleted = 0;
+      if (!DeleteFromSvs(id, &deleted, err.get())) {
+        ++Metrics::GetStats().svs_remove_exceptions_cnt;
+        VMSDK_LOG_EVERY_N_SEC(WARNING, nullptr, 10)
+            << "SVS_VAMANA delete failed: "
+            << SvsErrorToStatus(err.get(), "index_dynamic_delete_points");
+        failed.push_back(id);
+      } else if (deleted > 0) {
+        sent.push_back(id);
+      }
+    }
+  }
+  absl::MutexLock map_lock(&label_mutex_);
+  for (uint64_t id : batch) unsent_ids_.erase(id);
+  // A failed delete stays live in SVS, so searches keep skipping it and the
+  // next batch retries it.
+  for (uint64_t id : failed) {
+    unsent_ids_.insert(id);
+    unsent_deletes_.push_back(id);
+  }
+  deleted_ids_.insert(deleted_ids_.end(), sent.begin(), sent.end());
+  unsent_count_.store(unsent_ids_.size(), std::memory_order_release);
 }
 
 template <typename T>
@@ -1671,12 +1779,15 @@ void VectorSVS<T>::FreePendingRepairs() {
 
 template <typename T>
 void VectorSVS<T>::MaybeConsolidate() {
+  // Queued deletes go to SVS whenever the last pass has made room for them.
+  SendUnsentDeletes();
   auto due = [this]() {
     absl::ReaderMutexLock map_lock(&label_mutex_);
     // An index that deletes have emptied is due at once, so it is reset
     // (ResetIfEmptied) instead of holding the deleted slots.
     return deleted_ids_.size() >= kConsolidateDeleted ||
-           (label_to_record_.empty() && !deleted_ids_.empty());
+           (label_to_record_.empty() &&
+            (!deleted_ids_.empty() || !unsent_ids_.empty()));
   };
   if (!due()) return;
   if (!mutations_exclusive_.load(std::memory_order_acquire)) {
@@ -1742,6 +1853,9 @@ void VectorSVS<T>::ConsolidateConcurrently() {
   absl::Cleanup end = [check_reset] {
     if (check_reset) SvsMaintenance::End();
   };
+  // The pass made room in SVS for the next batch of queued deletes; send it
+  // before the pass counts as finished.
+  if (succeeded) SendUnsentDeletes();
   // Cleared before the reset check: a delete that empties the index before
   // the check is seen by it, and one that empties it after can schedule its
   // own pass, which resets it.
@@ -1781,6 +1895,12 @@ bool VectorSVS<T>::ConsolidatePass() {
   // compacts directly. SVS can't compact an index with no live entries; the
   // caller then frees the emptied index's handle (ResetIfEmptied).
   if (!HasLiveEntries(svs_index_)) return false;
+  {
+    // Emptied, with deletes not yet passed to SVS: the caller resets the
+    // index (ResetIfEmptied) rather than compacting it batch by batch.
+    absl::ReaderMutexLock map_lock(&label_mutex_);
+    if (label_to_record_.empty()) return false;
+  }
   // Compaction lets add_points reuse the freed slots. Shutdown doesn't need it.
   if (SvsMaintenance::Stopped()) return false;
   ScopedSvsError err;
@@ -1824,7 +1944,8 @@ bool VectorSVS<T>::ConsolidatePass() {
       << ", deleted=" << before
       << ", compact_ms=" << absl::ToInt64Milliseconds(absl::Now() - start)
       << ", compact_threads=" << compact_threads
-      << ", repairs=" << repairs_run_.exchange(0);
+      << ", repairs=" << repairs_run_.exchange(0)
+      << ", unsent=" << unsent_count_.load(std::memory_order_relaxed);
   return true;
 }
 
@@ -2069,6 +2190,11 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
     absl::ReaderMutexLock map_lock(&label_mutex_);
     header.mutable_deleted_ids()->Add(deleted_ids_.begin(), deleted_ids_.end());
   }
+  if (has_index && !unavailable) {
+    absl::ReaderMutexLock map_lock(&label_mutex_);
+    header.mutable_unsent_delete_ids()->Add(unsent_deletes_.begin(),
+                                            unsent_deletes_.end());
+  }
 
   std::string serialized;
   if (!header.SerializeToString(&serialized)) {
@@ -2184,9 +2310,18 @@ absl::Status VectorSVS<T>::OnTrackedKeysLoaded() {
     }
   }
   if (!rebuild_from_keyspace_) {
+    // Deletes saved before they reached SVS.
+    MaybeConsolidate();
     return absl::OkStatus();
   }
   rebuild_from_keyspace_ = false;
+  {
+    // The skipped payload held them; the rebuilt index never will.
+    absl::MutexLock map_lock(&label_mutex_);
+    unsent_deletes_.clear();
+    unsent_ids_.clear();
+    unsent_count_.store(0, std::memory_order_release);
+  }
   std::vector<std::pair<uint64_t, VectorRecord>> records;
   {
     absl::ReaderMutexLock map_lock(&label_mutex_);
