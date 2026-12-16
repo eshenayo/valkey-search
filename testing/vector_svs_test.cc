@@ -105,6 +105,23 @@ class VectorSVSTestPeer {
     }
     EXPECT_FALSE(busy()) << "consolidation still running";
   }
+  // Until the passes have sent every queued delete and compacted all but
+  // less than a trigger's worth. WaitForConsolidation can return between two
+  // passes: one ends before it schedules the next.
+  static void WaitForDrained(const VectorSVS<float> &index)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    const absl::Time deadline = absl::Now() + absl::Seconds(60);
+    auto pending = [&] {
+      absl::ReaderMutexLock lock(&index.label_mutex_);
+      return !index.unsent_ids_.empty() ||
+             index.deleted_ids_.size() >= index.ConsolidateTrigger();
+    };
+    while ((pending() || index.consolidating_.load()) &&
+           absl::Now() < deadline) {
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+    EXPECT_FALSE(index.consolidating_.load()) << "consolidation still running";
+  }
   static int RunningMaintenance() ABSL_NO_THREAD_SAFETY_ANALYSIS {
     absl::MutexLock lock(&SvsMaintenance::mutex_);
     return SvsMaintenance::running_;
@@ -139,6 +156,24 @@ class VectorSVSTestPeer {
       ABSL_NO_THREAD_SAFETY_ANALYSIS {
     absl::ReaderMutexLock lock(&index.label_mutex_);
     return index.deleted_ids_.size();
+  }
+  static void SendUnsentDeletes(VectorSVS<float> &index) {
+    index.SendUnsentDeletes();
+  }
+  // As a pass does once it has compacted them.
+  static void ForgetDeletedIds(VectorSVS<float> &index)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    absl::MutexLock lock(&index.label_mutex_);
+    index.deleted_ids_.clear();
+  }
+  static size_t DeletesPerPass(const VectorSVS<float> &index) {
+    return index.deletes_per_pass_.load();
+  }
+  // The deletes the next pass may take, with the size cap.
+  static size_t Batch(const VectorSVS<float> &index)
+      ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    absl::ReaderMutexLock lock(&index.label_mutex_);
+    return index.CurrentBatch();
   }
   static size_t UnsentDeleteCount(const VectorSVS<float> &index)
       ABSL_NO_THREAD_SAFETY_ANALYSIS {
@@ -1496,6 +1531,7 @@ TEST_F(VectorSVSTest, PassRechecksDeletesThatArrivedDuringIt) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
+  const size_t batch = VectorSVSTestPeer::Batch(**index);
   // A pass is "scheduled", so these deletes don't start one.
   VectorSVSTestPeer::SetConsolidating(**index, true);
   for (size_t i = 0; i < kDeletes; ++i) {
@@ -1517,20 +1553,21 @@ TEST_F(VectorSVSTest, PassRechecksDeletesThatArrivedDuringIt) {
           VMSDK_EXPECT_OK((*index)->RemoveRecord(
               IndexToKey(i), indexes::DeletionType::kRecord));
         }
-        // At most a trigger's worth reaches SVS; the rest wait for the pass.
-        EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index),
-                  kSvsDeletesPerPass);
+        // At most a batch reaches SVS; the rest wait for the pass.
+        EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), batch);
         EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index),
-                  2 * kDeletes - kSvsDeletesPerPass);
+                  2 * kDeletes - batch);
       });
   pass.join();
-  VectorSVSTestPeer::WaitForConsolidation(**index);
+  VectorSVSTestPeer::WaitForDrained(**index);
   // Each pass sends the next batch and rechecks it, until fewer than a
   // trigger's worth are left in SVS.
   EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index), 0u)
       << "the deletes made during the pass were not passed to SVS";
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index),
-            (2 * kDeletes) % kSvsDeletesPerPass)
+  // A slow pass (a sanitizer build) halves the batch, so compare with the
+  // index's current one.
+  EXPECT_LT(VectorSVSTestPeer::DeletedIdCount(**index),
+            VectorSVSTestPeer::DeletesPerPass(**index))
       << "the deletes made during the pass were not rechecked";
 }
 
@@ -1889,8 +1926,7 @@ TEST_F(VectorSVSTest, RestoredIndexConsolidatesInTheBackground) {
                                               indexes::DeletionType::kRecord));
   }
   VectorSVSTestPeer::WaitForConsolidation(**restored);
-  EXPECT_LT(VectorSVSTestPeer::DeletedIdCount(**restored),
-            kConsolidateDeleted)
+  EXPECT_LT(VectorSVSTestPeer::DeletedIdCount(**restored), kConsolidateDeleted)
       << "the delete trigger consolidated";
   for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
 }
@@ -2159,7 +2195,6 @@ TEST_F(VectorSVSTest, ResetOfAnEmptiedIndexCountsAsMaintenance) {
 TEST_F(VectorSVSTest, LoadedIndexKeepsDeletedSlots) {
   constexpr int kDim = 128;  // 512-byte vectors: 128 per 64 KiB block
   const size_t kKeys = 2000;
-  const size_t kDeletes = kConsolidateDeleted - 24;  // below the trigger
   auto proto = CreateSVSVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
                                          data_model::SVS_COMPRESSION_NONE);
   proto.set_initial_cap(16);
@@ -2172,6 +2207,8 @@ TEST_F(VectorSVSTest, LoadedIndexKeepsDeletedSlots) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
+  // Below the trigger.
+  const size_t kDeletes = VectorSVSTestPeer::Batch(**index) - 24;
   for (size_t i = 0; i < kDeletes; ++i) {
     VMSDK_EXPECT_OK(
         (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
@@ -2204,24 +2241,70 @@ TEST_F(VectorSVSTest, LoadedIndexKeepsDeletedSlots) {
   EXPECT_NE((*deleted)[0].external_id, IndexToKey(0))
       << "a deleted vector came back after the load";
 
-  // The deletes up to the trigger reclaim all of them.
-  for (size_t i = kDeletes; i < kConsolidateDeleted; ++i) {
+  // Deleting half the keys reaches the trigger, and the passes, a batch at a
+  // time, reclaim the saved slots with the rest.
+  for (size_t i = kDeletes; i < kKeys / 2; ++i) {
     VMSDK_EXPECT_OK(
         (*loaded)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
   }
-  VectorSVSTestPeer::WaitForConsolidation(**loaded);
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**loaded), 0u);
+  VectorSVSTestPeer::WaitForDrained(**loaded);
+  EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**loaded), 0u);
+  EXPECT_LT(VectorSVSTestPeer::DeletedIdCount(**loaded),
+            VectorSVSTestPeer::Batch(**loaded));
   EXPECT_LT(SvsDataBytes(**loaded), saved_bytes * 3 / 4)
       << "consolidation after the load didn't reclaim the deleted slots";
   for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
+}
+
+// A pass over its target halves the next batch, down to the minimum; a pass
+// within half of it grows the batch back by an eighth, up to the maximum.
+TEST(SvsDeletesPerPassTest, AdaptsToHowLongThePassTook) {
+  const absl::Duration slow = kSvsPassTarget + absl::Milliseconds(1);
+  const absl::Duration fast = kSvsPassTarget / 2;
+  const absl::Duration in_between = kSvsPassTarget * 3 / 4;
+  EXPECT_EQ(NextDeletesPerPass(kSvsDeletesPerPass, slow),
+            kSvsDeletesPerPass / 2);
+  EXPECT_EQ(NextDeletesPerPass(kSvsMinDeletesPerPass, slow),
+            kSvsMinDeletesPerPass);
+  EXPECT_EQ(NextDeletesPerPass(kSvsMinDeletesPerPass + 1, slow),
+            kSvsMinDeletesPerPass);
+  EXPECT_EQ(NextDeletesPerPass(kSvsDeletesPerPass, in_between),
+            kSvsDeletesPerPass);
+  EXPECT_EQ(NextDeletesPerPass(kSvsDeletesPerPass / 2, in_between),
+            kSvsDeletesPerPass / 2);
+  EXPECT_EQ(NextDeletesPerPass(kSvsDeletesPerPass / 2, fast),
+            kSvsDeletesPerPass / 2 + kSvsDeletesPerPass / 16);
+  EXPECT_EQ(NextDeletesPerPass(kSvsDeletesPerPass, fast), kSvsDeletesPerPass);
+  // Back from the minimum to the maximum within a few dozen fast passes.
+  size_t batch = kSvsMinDeletesPerPass;
+  int passes = 0;
+  while (batch < kSvsDeletesPerPass && passes < 100) {
+    batch = NextDeletesPerPass(batch, fast);
+    ++passes;
+  }
+  EXPECT_EQ(batch, kSvsDeletesPerPass);
+  EXPECT_LT(passes, 30);
+}
+
+// A pass never deletes more than about 1/degree of a small graph, and large
+// graphs keep the full batch.
+TEST(SvsDeletesPerPassTest, CapsTheBatchByTheGraphSize) {
+  constexpr size_t kDegree = 32;
+  EXPECT_EQ(SizeCappedDeletesPerPass(8000, kDegree), 8000 / kDegree);
+  EXPECT_EQ(SizeCappedDeletesPerPass(kSvsDeletesPerPass * kDegree, kDegree),
+            kSvsDeletesPerPass);
+  EXPECT_EQ(SizeCappedDeletesPerPass(1000000, kDegree), kSvsDeletesPerPass);
+  EXPECT_EQ(SizeCappedDeletesPerPass(100, kDegree), kSvsMinDeletesPerPass);
+  EXPECT_EQ(SizeCappedDeletesPerPass(0, kDegree), kSvsMinDeletesPerPass);
+  EXPECT_EQ(SizeCappedDeletesPerPass(8000, 0), kSvsDeletesPerPass);
 }
 
 // A bulk delete reaches SVS a trigger's worth at a time, so no compaction
 // takes a large share of the graph at once. Deletes still waiting never show
 // in results, and searches still fill k.
 TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
-  const size_t kKeys = 4000;
-  const size_t kDeletes = 3000;
+  const size_t kKeys = 2000;
+  const size_t kDeletes = 1500;
   const size_t kK = 10;
   auto index = VectorSVS<float>::Create(
       CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
@@ -2233,6 +2316,7 @@ TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
+  const size_t batch = VectorSVSTestPeer::Batch(**index);
   absl::flat_hash_set<std::string> deleted;
   // A pass is "scheduled", so the deletes queue up behind it.
   VectorSVSTestPeer::SetConsolidating(**index, true);
@@ -2241,14 +2325,12 @@ TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
         (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
     deleted.insert(std::string(IndexToKey(i)->Str()));
   }
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), kSvsDeletesPerPass);
-  EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index),
-            kDeletes - kSvsDeletesPerPass);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), batch);
+  EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index), kDeletes - batch);
   auto expect_live_results = [&](absl::string_view when) {
     for (size_t q = 0; q < 50; ++q) {
-      auto result =
-          (*index)->Search(VectorToStr(vectors[q * 37 % kKeys]), kK,
-                           CancelNever());
+      auto result = (*index)->Search(VectorToStr(vectors[q * 37 % kKeys]), kK,
+                                     CancelNever());
       VMSDK_EXPECT_OK(result);
       EXPECT_EQ(result->size(), kK) << when;
       for (const auto &n : *result) {
@@ -2261,20 +2343,67 @@ TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
 
   VectorSVSTestPeer::SetConsolidating(**index, false);
   VectorSVSTestPeer::ConsolidateConcurrently(**index);
-  VectorSVSTestPeer::WaitForConsolidation(**index);
+  VectorSVSTestPeer::WaitForDrained(**index);
   EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index), 0u);
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index),
-            kDeletes % kSvsDeletesPerPass);
+  EXPECT_LT(VectorSVSTestPeer::DeletedIdCount(**index),
+            VectorSVSTestPeer::DeletesPerPass(**index));
   expect_live_results("after the passes");
+}
+
+// Concurrent removes, and concurrent sends of the queued ones, never put more
+// than a batch of deletes in SVS between passes.
+TEST_F(VectorSVSTest, ConcurrentDeletesDontOverfillTheBatch) {
+  const size_t kKeys = 2000;
+  const size_t kThreads = 8;
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 2.0);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  // No pass runs, so only the batch limits what reaches SVS.
+  VectorSVSTestPeer::SetConsolidating(**index, true);
+  const size_t batch = VectorSVSTestPeer::Batch(**index);
+  const size_t kDeletes = kKeys / 2;
+  std::vector<std::thread> threads;
+  for (size_t t = 0; t < kThreads; ++t) {
+    threads.emplace_back([&, t] {
+      for (size_t i = t; i < kDeletes; i += kThreads) {
+        VMSDK_EXPECT_OK((*index)->RemoveRecord(IndexToKey(i),
+                                               indexes::DeletionType::kRecord));
+      }
+    });
+  }
+  for (auto &th : threads) th.join();
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), batch);
+  EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index), kDeletes - batch);
+
+  // A pass has reclaimed the batch; writers and the pass then send the next
+  // one at the same time.
+  VectorSVSTestPeer::ForgetDeletedIds(**index);
+  // The graph is a batch smaller, so the size cap may be too.
+  const size_t next_batch = VectorSVSTestPeer::Batch(**index);
+  threads.clear();
+  for (size_t t = 0; t < kThreads; ++t) {
+    threads.emplace_back(
+        [&] { VectorSVSTestPeer::SendUnsentDeletes(**index); });
+  }
+  for (auto &th : threads) th.join();
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), next_batch);
+  EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index),
+            kDeletes - batch - next_batch);
+  VectorSVSTestPeer::SetConsolidating(**index, false);
 }
 
 // Deletes that haven't reached SVS are saved with the index and passed to
 // SVS after a load, so the deleted vectors don't come back.
 TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
   constexpr int kDim = 128;
-  const size_t kKeys = 3000;
-  // A trigger's worth in SVS, the rest waiting.
-  const size_t kDeletes = kSvsDeletesPerPass + 476;
+  const size_t kKeys = 1500;
   auto proto = CreateSVSVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
                                          data_model::SVS_COMPRESSION_NONE);
   auto index = VectorSVS<float>::Create(proto, attribute_identifier,
@@ -2286,13 +2415,15 @@ TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
+  // A batch in SVS, the rest waiting.
+  const size_t batch = VectorSVSTestPeer::Batch(**index);
+  const size_t kDeletes = 3 * batch;
   VectorSVSTestPeer::SetConsolidating(**index, true);
   for (size_t i = 0; i < kDeletes; ++i) {
     VMSDK_EXPECT_OK(
         (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
   }
-  ASSERT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index),
-            kDeletes - kSvsDeletesPerPass);
+  ASSERT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**index), kDeletes - batch);
   for (size_t i = 0; i < kKeys; ++i) {
     records.push_back(ValkeyModule_CreateString(
         nullptr, (const char *)vectors[i].data(), kDim * sizeof(float)));
@@ -2309,9 +2440,9 @@ TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
   VMSDK_EXPECT_OK(
       (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
                                  SupplementalContentChunkIter(&rdb)));
-  VectorSVSTestPeer::WaitForConsolidation(**loaded);
+  VectorSVSTestPeer::WaitForDrained(**loaded);
   EXPECT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**loaded), 0u);
-  for (size_t i = kSvsDeletesPerPass; i < kDeletes; i += 25) {
+  for (size_t i = batch; i < kDeletes; i += 7) {
     auto result = (*loaded)->Search(VectorToStr(vectors[i]), 1, CancelNever());
     VMSDK_EXPECT_OK(result);
     ASSERT_EQ(result->size(), 1u);
