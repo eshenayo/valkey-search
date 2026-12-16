@@ -2452,6 +2452,70 @@ TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
   for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
 }
 
+// Ids of deletes still waiting after a load are live in SVS, so keys added
+// before they drain get new ids, and the drain doesn't delete those keys.
+TEST_F(VectorSVSTest, KeysAddedBeforeTheDrainDontReuseUnsentIds) {
+  constexpr int kDim = 128;
+  const size_t kKeys = 1500;
+  auto proto = CreateSVSVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
+                                         data_model::SVS_COMPRESSION_NONE);
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  const size_t kDeletes = 3 * 64;
+  auto vectors = DeterministicallyGenerateVectors(kKeys + kDeletes, kDim, 5.0);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  // Delete the keys with the highest ids; all but a batch wait.
+  VectorSVSTestPeer::SetConsolidating(**index, true);
+  for (size_t i = kKeys - kDeletes; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  ASSERT_GT(VectorSVSTestPeer::UnsentDeleteCount(**index), 0u);
+  std::vector<ValkeyModuleString *> records;
+  for (size_t i = 0; i < kKeys - kDeletes; ++i) {
+    records.push_back(ValkeyModule_CreateString(
+        nullptr, (const char *)vectors[i].data(), kDim * sizeof(float)));
+  }
+
+  FakeSafeRDB rdb;
+  VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+  ExpectHashGetsForRecords(records);
+  auto loaded = VectorSVS<float>::LoadFromRDB(
+      &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
+      SupplementalContentChunkIter(&rdb), 0);
+  VMSDK_EXPECT_OK(loaded);
+  // Hold the passes so the deletes keep waiting while new keys are added.
+  VectorSVSTestPeer::SetConsolidating(**loaded, true);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+  ASSERT_GT(VectorSVSTestPeer::UnsentDeleteCount(**loaded), 0u);
+  for (size_t j = 0; j < kDeletes; ++j) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(
+        **loaded, IndexToKey(kKeys + j),
+        VectorToStr(vectors[kKeys + j])));
+  }
+  VectorSVSTestPeer::SetConsolidating(**loaded, false);
+  // A delete schedules the passes that drain the queue.
+  VMSDK_EXPECT_OK(
+      (*loaded)->RemoveRecord(IndexToKey(0), indexes::DeletionType::kRecord));
+  VectorSVSTestPeer::WaitForDrained(**loaded);
+  ASSERT_EQ(VectorSVSTestPeer::UnsentDeleteCount(**loaded), 0u);
+  for (size_t j = 0; j < kDeletes; ++j) {
+    auto result =
+        (*loaded)->Search(VectorToStr(vectors[kKeys + j]), 1, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), 1u);
+    EXPECT_EQ((*result)[0].external_id, IndexToKey(kKeys + j));
+  }
+  for (auto *r : records) ValkeyModule_FreeString(nullptr, r);
+}
+
 // INITIAL_CAP sizes SVS's allocation block, so a small index no longer
 // reserves the full 16 MiB on its first add; an index without INITIAL_CAP
 // keeps the maximum.

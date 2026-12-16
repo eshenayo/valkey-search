@@ -2411,6 +2411,10 @@ uint64_t VectorSVS<T>::GetMaxLoadedLabel() const {
   for (const auto& [id, _] : label_to_record_) {
     if (id > max_label) max_label = id;
   }
+  // Unsent deletes are still live in SVS, so a new key can't reuse their ids.
+  for (uint64_t id : unsent_ids_) {
+    if (id > max_label) max_label = id;
+  }
   return max_label;
 }
 
