@@ -2056,6 +2056,10 @@ TEST_F(VectorSVSTest, KeptSlotPayloadIsMarkedForOlderReaders) {
   EXPECT_NE(header.svs_version(), svs_get_version());
   EXPECT_EQ(header.slots_kept_svs_version(), svs_get_version());
   EXPECT_EQ(static_cast<size_t>(header.deleted_ids_size()), kDeletes);
+  // Read the SVS payload too, as the iterator expects the whole section read.
+  while (in.HasNext()) {
+    ASSERT_TRUE(in.Next().ok());
+  }
 }
 
 // A kept-slot payload written by another SVS version is rebuilt from the
