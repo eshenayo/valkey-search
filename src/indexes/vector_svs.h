@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/node_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -47,7 +49,7 @@ struct svs_threadpool_interface;
 
 namespace valkey_search::indexes {
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Threadpool vtable installed on every SVS builder: parallel_for runs on the
 // calling thread, or across SvsMaintenanceThreads' width inside background
 // maintenance. Exposed for the unit tests.
@@ -204,8 +206,9 @@ class VectorSVS : public VectorType<T>,
       ValkeyModuleCtx *ctx, const AttributeDataType *attribute_data_type,
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,
-      SupplementalContentChunkIter &&iter,
-      int db_num) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+      SupplementalContentChunkIter &&iter, int db_num,
+      // Unused: SVS restores its key maps from the tracked-keys section.
+      TrackedKeys *key_labels = nullptr) ABSL_NO_THREAD_SAFETY_ANALYSIS;
   ~VectorSVS() override;
 
   size_t GetCapacity() const override ABSL_NO_THREAD_SAFETY_ANALYSIS;
@@ -221,10 +224,10 @@ class VectorSVS : public VectorType<T>,
   // Rejects vectors with non-finite components: SVS's graph search stalls on
   // NaN distances.
   bool IsValidVectorData(absl::string_view record) const override;
-  absl::StatusOr<std::vector<Neighbor>> SearchRange(
-      absl::string_view query, float radius, cancel::Token &cancellation_token,
-      std::unique_ptr<hnswlib::BaseFilterFunctor> filter = nullptr) override
-      ABSL_NO_THREAD_SAFETY_ANALYSIS;
+  absl::StatusOr<RangeResult> SearchRange(absl::string_view query,
+                                          const RangeQuery &range,
+                                          cancel::Token &cancellation_token)
+      override ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
  protected:
   absl::Status AddRecordImpl(uint64_t internal_id,
@@ -248,7 +251,7 @@ class VectorSVS : public VectorType<T>,
   // it; try_emplace instead of the base class's CHECK.
   VectorRecord &GetOrCreateVectorLockFree(uint64_t internal_id) override
       ABSL_LOCKS_EXCLUDED(label_mutex_);
-  VectorRecord &GetVector(uint64_t internal_id) const override
+  VectorRecord GetVector(uint64_t internal_id) const override
       ABSL_NO_THREAD_SAFETY_ANALYSIS;
   std::optional<hnswlib::tableint> GetAlgoIdLockFree(
       uint64_t internal_id) const override ABSL_NO_THREAD_SAFETY_ANALYSIS;
@@ -263,13 +266,16 @@ class VectorSVS : public VectorType<T>,
   VectorSVS(int dimensions, absl::string_view attribute_identifier,
             data_model::AttributeDataType attribute_data_type, int db_num);
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Up to `count` nearest neighbors of `query` as (distance, label), shared by
   // Search and SearchRange. `filter` may be null and is not consumed.
+  // `sq8_rerank` lets a converted SQ8 index re-rank its candidates with exact
+  // distances (search.svs-sq8-rerank-candidates).
   absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
   SearchKnn(absl::string_view query, uint64_t count,
             hnswlib::BaseFilterFunctor *filter,
-            std::optional<size_t> ef_runtime) ABSL_NO_THREAD_SAFETY_ANALYSIS;
+            std::optional<size_t> ef_runtime,
+            bool sq8_rerank) ABSL_NO_THREAD_SAFETY_ANALYSIS;
 
   // Adds one vector, building the index from it when there is no handle yet
   // (writer lock only for that first build, double-checked).
@@ -364,6 +370,14 @@ class VectorSVS : public VectorType<T>,
   mutable absl::Mutex label_mutex_ ABSL_ACQUIRED_AFTER(resize_mutex_);
   mutable absl::node_hash_map<uint64_t, VectorRecord> label_to_record_
       ABSL_GUARDED_BY(label_mutex_);
+  // Ids whose keyspace vector at load differs from the one SVS indexed before
+  // the save (a change still queued when a BGSAVE forked). GetVector reports
+  // no record for them, so the replayed change reaches SVS instead of looking
+  // unchanged. Cleared when the id's record is replaced or removed.
+  absl::flat_hash_set<uint64_t> stale_after_load_ ABSL_GUARDED_BY(label_mutex_);
+  // The saved vector hashes, by id, from LoadFromRDB until OnTrackedKeysLoaded
+  // compares them with the keyspace.
+  absl::flat_hash_map<uint64_t, uint64_t> saved_record_hashes_;
   // Ids deleted in SVS whose slots consolidation hasn't reclaimed yet, one
   // entry per deleted slot. Its size triggers consolidation; consolidation
   // and foreground saves (which consolidate) clear it. A delete racing a

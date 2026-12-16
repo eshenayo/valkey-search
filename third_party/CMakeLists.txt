@@ -4,8 +4,9 @@ add_subdirectory(hnswlib)
 add_subdirectory(snowball)
 add_subdirectory(icu)
 
-# SVS C API, x86_64 Linux only; elsewhere vector_svs.cc compiles as a stub.
-# Default: compile the public C API from the svs submodule (no LVQ/LeanVec).
+# SVS C API, x86_64 and aarch64 Linux only; elsewhere vector_svs.cc compiles
+# as a stub. Default: compile the public C API from the svs submodule (no
+# LVQ/LeanVec). The prebuilt archive is x86_64 only.
 # SVS_C_API_PREBUILT links the proprietary prebuilt archive instead. The C ABI
 # is identical in both, so LVQ/LeanVec availability is probed at runtime.
 option(SVS_C_API_PREBUILT
@@ -38,11 +39,12 @@ set(SVS_C_API_REQUIRED_ENTRY_POINTS
     svs_storage_create_leanvec_trained svs_storage_create_lvq
     svs_storage_create_simple svs_storage_create_sq svs_storage_free)
 
+if(SVS_C_API_PREBUILT AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
+  message(FATAL_ERROR "The prebuilt SVS C API requires x86_64 Linux")
+endif()
 if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
-        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
-  if(SVS_C_API_PREBUILT)
-    message(FATAL_ERROR "The prebuilt SVS C API requires x86_64 Linux")
-  endif()
+        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$"))
   message(STATUS "SVS C API: unavailable on this platform")
   return()
 endif()

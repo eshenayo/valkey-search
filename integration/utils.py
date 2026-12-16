@@ -7,11 +7,31 @@ import os
 import platform
 import shutil
 import threading
+
+import pytest
 from typing import Dict, Any, Optional
 from valkey.client import Valkey
 from valkey import ResponseError
 from ft_info_parser import FTInfoParser
 from valkeytestframework.util import waiters
+
+
+def server_threads(pid: int) -> int:
+    """Threads of the server process, without jemalloc's background threads.
+
+    jemalloc starts one when an allocation first touches a new arena, which
+    can be a module's first write from a worker thread, so they would make a
+    "no new threads" check depend on allocation timing.
+    """
+    count = 0
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            with open(f"/proc/{pid}/task/{tid}/comm") as comm:
+                if comm.read().strip() != "jemalloc_bg_thd":
+                    count += 1
+        except FileNotFoundError:
+            pass  # The thread exited while we listed them.
+    return count
 
 
 def wait_for_background_tasks(timeout=30):
@@ -112,6 +132,32 @@ def start_server_with_old_module(test_case, testdir, dbfilename, version,
     Returns (server, client, logfile, module_path).
     """
     server_path = os.getenv("VALKEY_SERVER_PATH")
+    module_path = extract_old_module(testdir, version)
+
+    server, client = test_case.create_server(
+        testdir=testdir,
+        server_path=server_path,
+        args={
+            "appendonly": "no",
+            "dbfilename": dbfilename,
+            "loadmodule": module_path,
+        },
+        wait_for_ping=wait_for_ping,
+        connect_client=connect_client,
+    )
+
+    logfile = os.path.join(server.cwd, server.args["logfile"])
+    return server, client, logfile, module_path
+
+
+def extract_old_module(testdir, version):
+    """Extract an older search module binary for this machine into testdir.
+
+    Maps version → integration/module/{version}-libsearch.so.zip. Skips the
+    test if the zip, or this machine's binary inside it, is missing.
+
+    Returns the extracted module path.
+    """
     module_dir = os.path.join(os.path.dirname(__file__), "module")
     zip_path = os.path.join(module_dir, f"{version}-libsearch.so.zip")
 
@@ -133,30 +179,29 @@ def start_server_with_old_module(test_case, testdir, dbfilename, version,
         )
     module_path = os.path.join(testdir, f"{version}-libsearch.so")
     with zipfile.ZipFile(zip_path, "r") as zf:
+        if module_member not in zf.namelist():
+            import pytest
+            pytest.skip(f"{zip_path} has no {module_member}")
         with zf.open(module_member) as source, open(module_path, "wb") as target:
             shutil.copyfileobj(source, target)
     os.chmod(module_path, 0o755)
-
-    server, client = test_case.create_server(
-        testdir=testdir,
-        server_path=server_path,
-        args={
-            "appendonly": "no",
-            "dbfilename": dbfilename,
-            "loadmodule": module_path,
-        },
-        wait_for_ping=wait_for_ping,
-        connect_client=connect_client,
-    )
-
-    logfile = os.path.join(server.cwd, server.args["logfile"])
-    return server, client, logfile, module_path
+    return module_path
 
 
 def cleanup_module_binary(module_path):
     """Remove an extracted module binary."""
     if module_path and os.path.exists(module_path):
         os.remove(module_path)
+
+
+# SVS_VAMANA is built on x86_64 and aarch64 Linux only (src/indexes/CMakeLists.txt);
+# elsewhere FT.CREATE with it returns an error, so its tests are skipped.
+SVS_AVAILABLE = platform.system() == "Linux" and platform.machine() in (
+    "x86_64", "amd64", "aarch64", "arm64")
+requires_svs = pytest.mark.skipif(
+    not SVS_AVAILABLE, reason="SVS_VAMANA is not built on this platform")
+# For algorithm parameter lists that include SVS_VAMANA.
+SVS_VAMANA_PARAM = pytest.param("SVS_VAMANA", marks=requires_svs)
 
 
 def skip_if_san_build():
@@ -234,3 +279,11 @@ class IndexingTestHelper:
             )
         
         waiters.wait_for_true(check_all_nodes_complete)
+
+
+def compatibility_usage(client: Valkey) -> Dict[str, int]:
+    """The INFO field search_compatibility_usage as {label: count}.
+
+    The server reports it as a comma-separated list of label=count, which
+    valkey-py parses into a dict; an empty list comes back as ""."""
+    return client.info("SEARCH").get("search_compatibility_usage") or {}

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <queue>
 #include <string>
@@ -43,6 +44,7 @@
 #include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
 #include "src/indexes/svs_capabilities.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/vector_base.h"
 #include "src/metrics.h"
 #include "src/query/search.h"
@@ -52,20 +54,26 @@
 #include "src/valkey_search_options.h"
 #include "third_party/hnswlib/hnswlib.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/memory_allocation.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/status/status_macros.h"
 #include "vmsdk/src/thread_pool.h"
 #include "vmsdk/src/valkey_module_api/valkey_module.h"
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 #include <svs/c/svs_c.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 #include "absl/strings/str_cat.h"
+#include "highwayhash/arch_specific.h"
+#include "highwayhash/hh_types.h"
+#include "highwayhash/highwayhash.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/svs_index.pb.h"
+#include "src/indexes/svs_limits.h"
 #include "src/indexes/svs_stream_adapter.h"
 #include "src/metrics.h"
 #include "vmsdk/src/utils.h"
@@ -75,7 +83,8 @@ namespace valkey_search::indexes {
 
 namespace {
 constexpr absl::string_view kUnavailableMsg =
-    "SVS_VAMANA is not available on this build (requires x86_64 Linux).";
+    "SVS_VAMANA is not available on this build (requires x86_64 or aarch64 "
+    "Linux).";
 
 // The alpha SVS builds with: ALPHA when given, otherwise SVS's per-metric
 // default (svs::VAMANA_ALPHA_MINIMIZE_DEFAULT for L2,
@@ -102,7 +111,7 @@ void FillSvsVamanaProto(const SVSBuildConfig& config,
 }
 }  // namespace
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 
 namespace {
 
@@ -214,25 +223,29 @@ svs_threadpool_t kSvsThreadpoolIface{&kSvsThreadpoolOps, nullptr};
 
 namespace {
 
-// Huge-page-aware custom allocator vtable. Requests at least one huge
-// page in size try three tiers in order: 2 MiB huge pages via
-// MAP_HUGETLB, opportunistic THP promotion via madvise(MADV_HUGEPAGE),
-// then bare mmap. Smaller requests skip the huge-page routes and use
-// small-page mmap so we do not round every metadata block up to 2 MiB.
-// Each successful allocation reports its actual size to
+// Custom allocator vtable for SVS's data and graph blocks. Requests of at
+// least one huge page use vmsdk's huge-page allocation, the same path as the
+// vector index chunks: a huge-page-aligned mapping with MADV_HUGEPAGE, when
+// THP is usable and vector-chunk-huge-pages is on. Otherwise they get a plain
+// mapping of the same length, so freeing does not depend on which path was
+// taken. Smaller requests use small-page mmap so we do not round every
+// metadata block up to a huge page. Each allocation reports its mapped size to
 // ValkeyModule_IncrExternalMemory so it counts against used_memory /
 // maxmemory just like the module's own malloc arena, and to the module's own
 // counter, so INFO SEARCH used_memory_bytes includes it as it does the
 // malloc arena.
-constexpr size_t kSvsAllocatorHugePageSize = 2 * 1024 * 1024;
 
-// SVS allocates data and graph in blocks of this size, reserved on the first
-// add. SVS's own default (0) is 2^30 bytes. The block is sized to hold
-// INITIAL_CAP vectors, within these bounds; an index with no INITIAL_CAP
-// (saved before it was honored) uses the maximum. Measured 16–64 MiB behave
-// identically for large indexes.
-constexpr size_t kSvsMinBlockSizeBytes = 64 * 1024;
-constexpr size_t kSvsBlockSizeBytes = 16 * 1024 * 1024;
+// Hash of a record's vector bytes, saved in the RDB header and compared after
+// a load, so the key is fixed rather than seeded per process.
+constexpr highwayhash::HHKey kRecordHashKey{
+    0x5d4f1e0a7c3b9286, 0x1f8e2d7c6b5a4938, 0x2c4e6a8b0d1f3e5c,
+    0x7a9b1c3d5e7f9012};
+uint64_t RecordHash(const VectorRecord& record, size_t bytes) {
+  uint64_t hash;
+  highwayhash::HHStateT<HH_TARGET> state(kRecordHashKey);
+  highwayhash::HighwayHashT(&state, record.GetRawVector(), bytes, &hash);
+  return hash;
+}
 
 // Consolidate once deleted slots reach a quarter of the live entries, and at
 // least kConsolidateMinDeleted, so the full-graph pass is amortized.
@@ -293,13 +306,34 @@ size_t SvsAllocatorSmallPageSize() {
   return cached;
 }
 
+bool SvsAllocatorHugeEligible(size_t size) {
+  return size >= vmsdk::kHugePageSize;
+}
+
 // Both alloc and dealloc round the caller's size using this helper so
 // they always agree on the mapping length passed to munmap.
 size_t SvsAllocatorAlignedSize(size_t size, size_t alignment) {
-  const size_t page_size = size >= kSvsAllocatorHugePageSize
-                               ? kSvsAllocatorHugePageSize
-                               : SvsAllocatorSmallPageSize();
-  return RoundUpToPageSize(size, std::max<size_t>(alignment, page_size));
+  if (SvsAllocatorHugeEligible(size)) {
+    return vmsdk::RoundUpToHugePage(RoundUpToPageSize(
+        size, std::max<size_t>(alignment, vmsdk::kHugePageSize)));
+  }
+  return RoundUpToPageSize(
+      size, std::max<size_t>(alignment, SvsAllocatorSmallPageSize()));
+}
+
+// A plain mapping counted as external memory; nullptr when either fails.
+void* SvsAllocatorMapPlain(size_t bytes) {
+  void* ptr = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ptr == MAP_FAILED) {
+    return nullptr;
+  }
+  if (ValkeyModule_IncrExternalMemory(bytes) != VALKEYMODULE_OK) {
+    munmap(ptr, bytes);
+    return nullptr;
+  }
+  vmsdk::ReportAllocMemorySize(bytes);
+  return ptr;
 }
 
 void* SvsAllocatorAllocate(void* /*self*/, size_t size, size_t alignment,
@@ -307,31 +341,16 @@ void* SvsAllocatorAllocate(void* /*self*/, size_t size, size_t alignment,
   if (size == 0) {
     return nullptr;
   }
-  const bool huge_eligible = size >= kSvsAllocatorHugePageSize;
   const size_t aligned_size = SvsAllocatorAlignedSize(size, alignment);
-
-  void* ptr = MAP_FAILED;
-  if (huge_eligible) {
-    ptr = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
-  }
-  if (ptr == MAP_FAILED) {
-    ptr = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE,
-               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (ptr == MAP_FAILED) {
+  if (SvsAllocatorHugeEligible(size) && vmsdk::UseHugePageAllocation()) {
+    try {
+      return vmsdk::AllocateHugePages(aligned_size);
+    } catch (const std::bad_alloc&) {
+      // SVS reports a null block as an allocation failure.
       return nullptr;
     }
-    if (huge_eligible) {
-      // Opportunistically ask the kernel to back this region with
-      // huge pages if transparent-hugepage is enabled. Best effort;
-      // ignore failures. Skipped for small requests where THP
-      // promotion is unlikely to fire.
-      madvise(ptr, aligned_size, MADV_HUGEPAGE);
-    }
   }
-  ValkeyModule_IncrExternalMemory(aligned_size);
-  vmsdk::ReportAllocMemorySize(aligned_size);
-  return ptr;
+  return SvsAllocatorMapPlain(aligned_size);
 }
 
 void SvsAllocatorDeallocate(void* /*self*/, void* ptr, size_t size,
@@ -340,6 +359,13 @@ void SvsAllocatorDeallocate(void* /*self*/, void* ptr, size_t size,
     return;
   }
   const size_t aligned_size = SvsAllocatorAlignedSize(size, alignment);
+  if (SvsAllocatorHugeEligible(size)) {
+    // Handles both huge-eligible paths: each mapped exactly aligned_size, and
+    // a failed munmap (a merged mapping that cannot be split) still releases
+    // the memory and keeps the counters right.
+    vmsdk::FreeHugePages(static_cast<char*>(ptr), aligned_size);
+    return;
+  }
   munmap(ptr, aligned_size);
   ValkeyModule_DecrExternalMemory(aligned_size);
   vmsdk::ReportFreeMemorySize(aligned_size);
@@ -549,7 +575,8 @@ void SvsLogCallback(void* self, svs_log_level_t level, const char* msg) {
                                 : level == SVS_LOG_LEVEL_INFO ? VERBOSE
                                                               : WARNING;
   VMSDK_LOG(valkey_level, nullptr)
-      << "SVS[" << static_cast<const char*>(self) << "] " << msg;
+      << "SVS[" << vmsdk::config::RedactIfNeeded(static_cast<const char*>(self))
+      << "] " << msg;
 }
 
 svs_logging_ops_t kSvsLogOps = SVS_INIT_LOGGING_OPS(SvsLogCallback);
@@ -787,7 +814,7 @@ bool BuildConfigMatches(const SVSBuildConfig& expected,
 
 }  // namespace
 
-#endif  // __linux__ && __x86_64__
+#endif  // __linux__ && (__x86_64__ || __aarch64__)
 
 uint64_t SvsConversionPeakBytes(const SVSBuildConfig& config, int dimensions,
                                 size_t vectors) {
@@ -1129,7 +1156,7 @@ bool SvsMaintenance::Stopped() {
 }
 
 void InitSvsLogging() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Covers SVS work without a per-index logger.
   if (svs_logger_h l = MakeSvsLogger("global")) {
     svs_set_default_logger(l, nullptr);
@@ -1147,7 +1174,7 @@ VectorSVS<T>::VectorSVS(int dimensions, absl::string_view attribute_identifier,
 
 template <typename T>
 VectorSVS<T>::~VectorSVS() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   if (!unavailable_.empty()) {
     --Metrics::GetStats().svs_unavailable_indexes;
   }
@@ -1163,7 +1190,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::Create(
     const data_model::VectorIndex& vector_index_proto,
     absl::string_view attribute_identifier,
     data_model::AttributeDataType attribute_data_type, int db_num) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   if (!ToSvsDistanceMetric(vector_index_proto.distance_metric()).has_value()) {
     return absl::InvalidArgumentError(
         "SVS_VAMANA: unsupported DISTANCE_METRIC");
@@ -1196,7 +1223,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::Create(
     instance->unavailable_settings_ = svs_proto;
     ++Metrics::GetStats().svs_unavailable_indexes;
     VMSDK_LOG(WARNING, nullptr)
-        << "SVS_VAMANA index " << attribute_identifier << ": "
+        << "SVS_VAMANA index "
+        << vmsdk::config::RedactIfNeeded(attribute_identifier) << ": "
         << instance->unavailable_
         << ". It tracks its keys; searches that need its storage fail, exact "
            "(pre-filtered) searches still run, and a build that supports it "
@@ -1242,8 +1270,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     ValkeyModuleCtx* /*ctx*/, const AttributeDataType* attribute_data_type,
     const data_model::VectorIndex& vector_index_proto,
     absl::string_view attribute_identifier, SupplementalContentChunkIter&& iter,
-    int db_num) {
-#if defined(__linux__) && defined(__x86_64__)
+    int db_num, TrackedKeys* /*key_labels*/) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   const absl::Time load_start = absl::Now();
   RDBChunkInputStream input(std::move(iter));
   // On success the terminator invariant already leaves input drained; on
@@ -1304,17 +1332,20 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     if (svs_version_mismatch) {
       if (header.svs_version() == kSvsVersionWithoutPayload) {
         VMSDK_LOG(WARNING, nullptr)
-            << "SVS_VAMANA index " << attribute_identifier
+            << "SVS_VAMANA index "
+            << vmsdk::config::RedactIfNeeded(attribute_identifier)
             << " was saved by a build that could not create its storage. "
                "Rebuilding it from the keyspace.";
       } else if (saved_svs_version == current_svs_version) {
         VMSDK_LOG(WARNING, nullptr)
-            << "SVS_VAMANA index " << attribute_identifier
+            << "SVS_VAMANA index "
+            << vmsdk::config::RedactIfNeeded(attribute_identifier)
             << " was saved with its deleted slots kept, which this build's "
                "SVS can't load. Rebuilding it from the keyspace.";
       } else {
         VMSDK_LOG(WARNING, nullptr)
-            << "SVS_VAMANA index " << attribute_identifier
+            << "SVS_VAMANA index "
+            << vmsdk::config::RedactIfNeeded(attribute_identifier)
             << " was saved with SVS version " << saved_svs_version
             << "; this build is SVS version " << current_svs_version
             << ". Rebuilding it from the keyspace.";
@@ -1343,6 +1374,13 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
     }
     instance->compression_pending_.store(header.compression_pending(),
                                          std::memory_order_relaxed);
+    if (header.record_hash_ids_size() == header.record_hashes_size()) {
+      instance->saved_record_hashes_.reserve(header.record_hash_ids_size());
+      for (int i = 0; i < header.record_hash_ids_size(); ++i) {
+        instance->saved_record_hashes_.emplace(header.record_hash_ids(i),
+                                               header.record_hashes(i));
+      }
+    }
     const SVSBuildConfig storage_config = instance->StorageConfig();
     SvsRdbInputStream adapter(input);
     svs_stream_interface iface = adapter.AsInterface();
@@ -1417,7 +1455,8 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
       }
     }
     VMSDK_LOG(NOTICE, nullptr)
-        << "SVS index loaded: attribute=" << attribute_identifier
+        << "SVS index loaded: attribute="
+        << vmsdk::config::RedactIfNeeded(attribute_identifier)
         << ", num_elements=" << num_elements << ", compression="
         << data_model::SVSCompressionType_Name(
                (*result)->build_config_.compression)
@@ -1436,7 +1475,7 @@ absl::StatusOr<std::shared_ptr<VectorSVS<T>>> VectorSVS<T>::LoadFromRDB(
 
 template <typename T>
 bool VectorSVS<T>::IsValidVectorData(absl::string_view record) const {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   return CheckFiniteVector<T>(reinterpret_cast<const T*>(record.data()),
                               record.size() / sizeof(T))
       .ok();
@@ -1451,12 +1490,12 @@ size_t VectorSVS<T>::GetCapacity() const {
   return build_config_.initial_cap;
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 template <typename T>
 absl::StatusOr<std::priority_queue<std::pair<float, hnswlib::labeltype>>>
 VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
                         hnswlib::BaseFilterFunctor* filter,
-                        std::optional<size_t> ef_runtime) {
+                        std::optional<size_t> ef_runtime, bool sq8_rerank) {
   std::priority_queue<std::pair<float, hnswlib::labeltype>> knn;
   // Unimplemented, not FailedPrecondition: fan-out reads the latter as a
   // cluster consistency failure and would replace the reason.
@@ -1468,6 +1507,11 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
         absl::StrCat("SVS_VAMANA search: query vector blob size (",
                      query.size(), ") does not match index's expected size (",
                      dimensions_ * GetDataTypeSize(), ")."));
+  }
+  if (ef_runtime.has_value() && *ef_runtime > kMaxSVSSearchWindowSize) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("EF_RUNTIME for an SVS_VAMANA field cannot exceed ",
+                     kMaxSVSSearchWindowSize, "."));
   }
 
   // Validated before the early returns, so a non-finite query is rejected
@@ -1492,10 +1536,24 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   if (k == 0) {
     return knn;
   }
+  // SQ8 scores candidates on its quantized vectors. Fetching more candidates
+  // and re-ranking them with exact distances from the stored vectors reaches
+  // a given recall with a much smaller search window. Before the conversion
+  // the index is uncompressed and already exact.
+  const size_t candidates =
+      sq8_rerank &&
+              build_config_.compression == data_model::SVS_COMPRESSION_SQ8 &&
+              !compression_pending_.load(std::memory_order_acquire)
+          ? static_cast<size_t>(options::GetSvsSq8RerankCandidates().GetValue())
+          : 0;
+  // Every KNN on a converted SQ8 index is re-ranked, so its scores are exact
+  // whatever k and the index size; it fetches at least k candidates.
+  const bool rerank = candidates > 0;
+  const size_t fetch = std::max(k, std::min(candidates, live));
 
   ScopedSvsError err;
   const size_t effective_window = std::max<size_t>(
-      k, ef_runtime.value_or(build_config_.search_window_size));
+      fetch, ef_runtime.value_or(build_config_.search_window_size));
   SearchParamsPtr search_params(
       svs_search_params_create_vamana(effective_window, err.get()));
   if (!search_params) {
@@ -1510,11 +1568,45 @@ VectorSVS<T>::SearchKnn(absl::string_view query, uint64_t count,
   auto results_cleanup =
       absl::MakeCleanup([&results]() { svs_search_results_free(&results); });
 
-  if (!svs_index_search_topk(svs_index_, fp32_query, /*num_queries=*/1, k,
+  if (!svs_index_search_topk(svs_index_, fp32_query, /*num_queries=*/1, fetch,
                              &results, search_params.get(), filter_arg,
                              err.get())) {
     ++Metrics::GetStats().svs_search_exceptions_cnt;
     return SvsErrorToStatus(err.get(), "index_search_topk");
+  }
+  if (rerank) {
+    // Exact distances from ComputeDistance, the function pre-filtered search
+    // uses. Like SVS's own KNN scores, they aren't clamped.
+    const float query_magnitude =
+        normalize_ ? CalcReciprocalMagnitude(query, this->GetVectorDataType())
+                   : 1.0f;
+    std::vector<std::pair<float, hnswlib::labeltype>> exact;
+    exact.reserve(results.total_results);
+    {
+      absl::ReaderMutexLock map_lock(&label_mutex_);
+      for (size_t i = 0; i < results.total_results; ++i) {
+        const uint64_t id = results.indices[i];
+        auto it = label_to_record_.find(id);
+        if (it == label_to_record_.end() || !it->second) continue;
+        const float magnitude =
+            normalize_ ? query_magnitude * it->second.GetReciprocalMagnitude()
+                       : query_magnitude;
+        float distance = ComputeDistance(query, it->second, magnitude);
+        // A non-finite exact distance keeps SVS's own score, as without the
+        // re-rank. For example, a finite COSINE vector whose squared norm
+        // overflows float has a reciprocal magnitude of 0, so its exact
+        // distance is inf * 0 (NaN), while SVS scores it as a zero vector.
+        if (scoring::IsNaN(distance) || scoring::IsInf(distance)) {
+          distance =
+              SvsToDistance(this->distance_metric_, results.distances[i]);
+        }
+        exact.emplace_back(distance, static_cast<hnswlib::labeltype>(id));
+      }
+    }
+    const size_t keep = std::min(k, exact.size());
+    std::partial_sort(exact.begin(), exact.begin() + keep, exact.end());
+    for (size_t i = 0; i < keep; ++i) knn.push(exact[i]);
+    return knn;
   }
 
   // Callers rank and compare against a radius by score, so every result must
@@ -1532,13 +1624,14 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
     absl::string_view query, uint64_t count, cancel::Token& cancellation_token,
     std::unique_ptr<hnswlib::BaseFilterFunctor> filter,
     std::optional<size_t> ef_runtime, bool enable_partial_results) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   VMSDK_ASSIGN_OR_RETURN(auto knn,
-                         SearchKnn(query, count, filter.get(), ef_runtime));
+                         SearchKnn(query, count, filter.get(), ef_runtime,
+                                   /*sq8_rerank=*/true));
   // SVS can't be cancelled mid-search and polls the token too rarely for its
   // periodic deadline check, so check the deadline now that it has returned.
   // Without partial results, a timed-out query reports the timeout.
-  if (!enable_partial_results && cancellation_token->IsCancelledNow()) {
+  if (!enable_partial_results && cancellation_token.IsCancelledNow()) {
     return absl::CancelledError(query::kTimeoutMsg);
   }
   return this->CreateReply(knn);
@@ -1553,36 +1646,65 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::Search(
 #endif
 }
 
-// Fetches up to search.max-nonvector-search-results-fetched nearest
-// neighbors and keeps those within the radius. When the fetch reaches the cap
-// with its farthest candidate still in range, keys may be missing, so every
-// vector is scanned exactly instead.
+// Fetches up to the result cap's worth of nearest neighbors and keeps those
+// within the radius. When the fetch reaches the cap with its farthest
+// candidate still in range, keys may be missing, so every vector is scanned
+// exactly instead. SVS_VAMANA accepts $EPSILON but doesn't use it.
 template <typename T>
-absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
-    absl::string_view query, float radius, cancel::Token& cancellation_token,
-    std::unique_ptr<hnswlib::BaseFilterFunctor> filter) {
-#if defined(__linux__) && defined(__x86_64__)
-  const size_t max_candidates = static_cast<size_t>(
-      options::GetMaxNonVectorSearchResultsFetched().GetValue());
+absl::StatusOr<RangeResult> VectorSVS<T>::SearchRange(
+    absl::string_view query, const RangeQuery& range,
+    cancel::Token& cancellation_token) {
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  VMSDK_ASSIGN_OR_RETURN(const float radius,
+                         this->ValidateRangeSearchInputs(query, range));
+  // As in SearchKnn, checked before the exact-scan shortcuts below.
+  if (!unavailable_.empty()) {
+    return absl::UnimplementedError(unavailable_);
+  }
+  VMSDK_RETURN_IF_ERROR(
+      CheckFiniteVector<T>(reinterpret_cast<const T*>(query.data()),
+                           static_cast<size_t>(dimensions_)));
+  const size_t max_candidates = RangeResultLimit(
+      range, static_cast<size_t>(
+                 options::GetMaxNonVectorSearchResultsFetched().GetValue()));
+  auto exact_scan = [&](RangeFallback fallback) {
+    RangeResult result = this->SearchRangeExhaustive(
+        query, radius, cancellation_token, max_candidates, range.filter);
+    result.fallback = fallback;
+    return result;
+  };
+  // A cap of 0 uses the bounded exact scan to look for one witness.
+  if (max_candidates == 0) {
+    return exact_scan(RangeFallback::kCapZero);
+  }
+  // COSINE distances clamp into [0, 2], so radius 2 holds every key.
+  if (this->normalize_ && radius >= 2.0f) {
+    return exact_scan(RangeFallback::kCosineFullRadius);
+  }
+  // Not re-ranked: the radius applies to the scores SVS computes.
   VMSDK_ASSIGN_OR_RETURN(
-      auto knn, SearchKnn(query, max_candidates, filter.get(), std::nullopt));
+      auto knn, SearchKnn(query, max_candidates, range.filter, range.ef_runtime,
+                          /*sq8_rerank=*/false));
   // As in Search: check the deadline now that SVS has returned. A timed-out
   // query keeps the candidates SVS found and skips the exhaustive scan; the
   // caller reports the timeout unless partial results are enabled.
-  const bool timed_out = cancellation_token->IsCancelledNow();
+  const bool timed_out = cancellation_token.IsCancelledNow();
 
   const bool fetch_full = knn.size() >= max_candidates;
   if (!timed_out && fetch_full &&
       (knn.empty() || this->ClampCosineDistance(knn.top().first) <= radius)) {
-    query::RecordNonVectorResultsFetchedLimited();
-    return this->SearchRangeExhaustive(query, radius, cancellation_token,
-                                       filter.get());
+    // A probe only has to lose to its sibling, so it reports truncation
+    // instead of paying for the scan.
+    if (range.probe_limit.has_value()) {
+      return RangeResult{.truncated = true};
+    }
+    return exact_scan(RangeFallback::kShellFilled);
   }
 
-  std::vector<Neighbor> neighbors;
-  neighbors.reserve(knn.size());
+  RangeResult result;
+  result.neighbors.reserve(knn.size());
   for (; !knn.empty(); knn.pop()) {
-    if (!timed_out && cancellation_token->IsCancelled()) {
+    if (!timed_out && cancellation_token.IsCancelled()) {
       break;
     }
     const auto [distance, label] = knn.top();
@@ -1592,15 +1714,14 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
     }
     auto key = this->GetKeyDuringSearch(label);
     if (key.ok()) {
-      neighbors.emplace_back(*key, clamped);
+      result.neighbors.emplace_back(*key, clamped);
     }
   }
-  return neighbors;
+  return result;
 #else
   (void)query;
-  (void)radius;
+  (void)range;
   (void)cancellation_token;
-  (void)filter;
   return absl::UnimplementedError(kUnavailableMsg);
 #endif
 }
@@ -1608,7 +1729,7 @@ absl::StatusOr<std::vector<Neighbor>> VectorSVS<T>::SearchRange(
 template <typename T>
 absl::Status VectorSVS<T>::AddRecordImpl(uint64_t internal_id,
                                          VectorRecord&& vector_record) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   const T* raw = reinterpret_cast<const T*>(vector_record.GetRawVector());
   if (!unavailable_.empty()) {
     // No storage: only track the record, without preparing SVS input.
@@ -1661,7 +1782,7 @@ absl::Status VectorSVS<T>::AddRecordImpl(uint64_t internal_id,
 
 template <typename T>
 absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   {
     absl::ReaderMutexLock map_lock(&label_mutex_);
     if (!label_to_record_.contains(internal_id)) {
@@ -1696,6 +1817,7 @@ absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
   {
     absl::MutexLock map_lock(&label_mutex_);
     label_to_record_.erase(internal_id);
+    stale_after_load_.erase(internal_id);
     if (deleted > 0) deleted_ids_.push_back(internal_id);
   }
   MaybeConsolidate();
@@ -1711,7 +1833,7 @@ absl::Status VectorSVS<T>::RemoveRecordImpl(uint64_t internal_id) {
 template <typename T>
 absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
                                             VectorRecord&& vector_record) {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // No replace primitive in the C API and add_points rejects a duplicate id,
   // so modify is delete then add; the gap is invisible to search (phase gate).
   const T* raw = reinterpret_cast<const T*>(vector_record.GetRawVector());
@@ -1721,6 +1843,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
         CheckFiniteVector<T>(raw, static_cast<size_t>(dimensions_)));
     absl::MutexLock map_lock(&label_mutex_);
     label_to_record_[internal_id] = std::move(vector_record);
+    stale_after_load_.erase(internal_id);
     return absl::OkStatus();
   }
   std::vector<float> scratch;
@@ -1763,6 +1886,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
       {
         absl::MutexLock map_lock(&label_mutex_);
         label_to_record_[internal_id] = std::move(vector_record);
+        stale_after_load_.erase(internal_id);
       }
       replaced = true;
     }
@@ -1778,6 +1902,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
   {
     absl::MutexLock map_lock(&label_mutex_);
     label_to_record_[internal_id] = std::move(vector_record);
+    stale_after_load_.erase(internal_id);
   }
   MaybeConvert();
   return absl::OkStatus();
@@ -1788,7 +1913,7 @@ absl::Status VectorSVS<T>::ModifyRecordImpl(uint64_t internal_id,
 #endif
 }
 
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 template <typename T>
 absl::Status VectorSVS<T>::InsertVector(uint64_t internal_id,
                                         const float* fp32) {
@@ -1945,7 +2070,8 @@ bool VectorSVS<T>::ConsolidatePass() {
         deleted_ids_.begin() + std::min(before, deleted_ids_.size()));
   }
   VMSDK_LOG(VERBOSE, nullptr)
-      << "SVS index consolidated: attribute=" << this->attribute_identifier_
+      << "SVS index consolidated: attribute="
+      << vmsdk::config::RedactIfNeeded(this->attribute_identifier_)
       << ", deleted=" << before
       << ", consolidate_ms=" << absl::ToInt64Milliseconds(consolidated - start)
       << ", compact_ms="
@@ -2148,7 +2274,7 @@ absl::Status VectorSVS<T>::AddPoint(uint64_t internal_id, const float* fp32) {
   }
   return absl::OkStatus();
 }
-#endif  // __linux__ && __x86_64__
+#endif  // __linux__ && (__x86_64__ || __aarch64__)
 
 template <typename T>
 void VectorSVS<T>::ToProtoImpl(
@@ -2215,7 +2341,7 @@ int VectorSVS<T>::RespondWithInfoImpl(ValkeyModuleCtx* ctx) const {
   // Bytes SVS holds for the index's graph, data and metadata; 0 before the
   // first add.
   size_t memory_bytes = 0;
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   memory_bytes = MemoryBytesForInfo();
 #endif
   ValkeyModule_ReplyWithSimpleString(ctx, "memory_bytes");
@@ -2233,7 +2359,7 @@ int VectorSVS<T>::RespondWithInfoImpl(ValkeyModuleCtx* ctx) const {
 template <typename T>
 absl::Status VectorSVS<T>::SaveIndexImpl(
     RDBChunkOutputStream chunked_out) const {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   // Writer, not reader: it keeps the deleted ids below consistent with the
   // payload (mutations and consolidation hold the reader side), and a
   // non-FINE_GRAIN svs_index_save_stream consolidates and compacts the live
@@ -2274,6 +2400,16 @@ absl::Status VectorSVS<T>::SaveIndexImpl(
       compression_pending_.load(std::memory_order_relaxed));
   header.set_element_type(GetVectorDataType());
   header.set_dimensionality(static_cast<uint32_t>(dimensions_));
+  if (has_index && !unavailable) {
+    absl::ReaderMutexLock map_lock(&label_mutex_);
+    header.mutable_record_hash_ids()->Reserve(label_to_record_.size());
+    header.mutable_record_hashes()->Reserve(label_to_record_.size());
+    for (const auto& [id, record] : label_to_record_) {
+      if (!record) continue;
+      header.add_record_hash_ids(id);
+      header.add_record_hashes(RecordHash(record, GetVectorDataSize()));
+    }
+  }
   if (unavailable) {
     *header.mutable_build_config() = unavailable_settings_;
   } else {
@@ -2355,8 +2491,11 @@ VectorRecord& VectorSVS<T>::GetOrCreateVectorLockFree(uint64_t internal_id) {
 }
 
 template <typename T>
-VectorRecord& VectorSVS<T>::GetVector(uint64_t internal_id) const {
+VectorRecord VectorSVS<T>::GetVector(uint64_t internal_id) const {
   absl::ReaderMutexLock lock(&label_mutex_);
+  if (stale_after_load_.contains(internal_id)) {
+    return VectorRecord();
+  }
   return GetVectorLockFree(internal_id);
 }
 
@@ -2373,8 +2512,31 @@ std::optional<hnswlib::tableint> VectorSVS<T>::GetAlgoIdLockFree(
 
 template <typename T>
 absl::Status VectorSVS<T>::OnTrackedKeysLoaded() {
-#if defined(__linux__) && defined(__x86_64__)
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
   absl::Cleanup convert = [this]() { MaybeConvert(); };
+  if (!saved_record_hashes_.empty()) {
+    size_t stale = 0;
+    {
+      absl::MutexLock map_lock(&label_mutex_);
+      for (const auto& [id, record] : label_to_record_) {
+        auto saved = saved_record_hashes_.find(id);
+        if (record && saved != saved_record_hashes_.end() &&
+            RecordHash(record, this->GetVectorDataSize()) != saved->second) {
+          stale_after_load_.insert(id);
+          ++stale;
+        }
+      }
+    }
+    saved_record_hashes_ = {};
+    if (stale > 0) {
+      VMSDK_LOG(NOTICE, nullptr)
+          << "SVS_VAMANA index "
+          << vmsdk::config::RedactIfNeeded(this->attribute_identifier_) << ": "
+          << stale
+          << " keys changed after the index was saved; their queued changes "
+             "will update SVS";
+    }
+  }
   if (!rebuild_from_keyspace_) {
     return absl::OkStatus();
   }
