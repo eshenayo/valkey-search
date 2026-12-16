@@ -53,7 +53,6 @@ struct svs_threadpool_interface;
 
 namespace valkey_search::indexes {
 
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Compact once this many deleted slots are pending, whatever the index size.
 // With background repairs, a larger batch lengthens every compaction (which
 // blocks the index) without raising throughput, and a smaller one pays a
@@ -89,6 +88,7 @@ size_t SizeCappedDeletesPerPass(size_t graph_nodes, size_t max_degree);
 // it took at most half of it.
 size_t NextDeletesPerPass(size_t batch, absl::Duration pass);
 
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Threadpool vtable installed on every SVS builder: parallel_for runs on the
 // calling thread, or across SvsMaintenanceThreads' width inside background
 // maintenance. Exposed for the unit tests.
