@@ -1616,11 +1616,25 @@ void VectorSVS<T>::MaybeConsolidate() {
 template <typename T>
 void VectorSVS<T>::ConsolidateConcurrently() {
   const bool succeeded = ConsolidatePass();
-  if (!succeeded && !SvsMaintenance::Stopped()) {
-    absl::WriterMutexLock lock(&resize_mutex_);
-    ResetIfEmptied();
-  }
+  // A pass that didn't succeed may have found the index emptied, so it checks
+  // for a reset. The check counts as maintenance, from before the flag below
+  // is cleared, so shutdown skips it or waits for it.
+  const bool check_reset = !succeeded && SvsMaintenance::Begin();
+  absl::Cleanup end = [check_reset] {
+    if (check_reset) SvsMaintenance::End();
+  };
+  // Cleared before the reset check: a delete that empties the index before
+  // the check is seen by it, and one that empties it after can schedule its
+  // own pass, which resets it.
   consolidating_.store(false);
+  if (check_reset) {
+    {
+      absl::WriterMutexLock lock(&resize_mutex_);
+      if (!SvsMaintenance::Stopped()) ResetIfEmptied();
+    }
+    // Test hook: after the reset check, still counted as maintenance.
+    BACKGROUND_PAUSEPOINT("svs_consolidate_after_reset");
+  }
   // Deletes that arrived during the pass couldn't schedule one, so check them
   // now. Not after a failure (no immediate retry), an emptied index or
   // shutdown, where the pass reports false.
