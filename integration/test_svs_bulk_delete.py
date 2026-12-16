@@ -104,12 +104,16 @@ def _wait_drained(client: Valkey) -> None:
 
 
 class _PingLatency:
-    """PINGs every 10 ms from its own connection; records the slowest."""
+    """PINGs every 10 ms from its own connection; records the slowest.
+
+    A failed PING fails the test when the block exits.
+    """
 
     def __init__(self, client: Valkey):
         self._client = client
         self._stop = threading.Event()
         self.max_s = 0.0
+        self.error = None
         self._thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
@@ -117,7 +121,8 @@ class _PingLatency:
             t = time.monotonic()
             try:
                 self._client.ping()
-            except Exception:
+            except Exception as e:
+                self.error = e
                 return
             self.max_s = max(self.max_s, time.monotonic() - t)
             time.sleep(0.01)
@@ -129,6 +134,8 @@ class _PingLatency:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join(timeout=10)
+        if exc[0] is None and self.error is not None:
+            raise AssertionError(f"PING failed: {self.error!r}")
 
 
 class TestSvsBulkDelete(ValkeySearchTestCaseDebugMode):
