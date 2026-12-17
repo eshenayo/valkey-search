@@ -2402,8 +2402,9 @@ TEST_F(VectorSVSTest, ConcurrentDeletesDontOverfillTheBatch) {
 // Deletes that haven't reached SVS are saved with the index and passed to
 // SVS after a load, so the deleted vectors don't come back.
 TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
-  constexpr int kDim = 128;
-  const size_t kKeys = 1500;
+  constexpr int kDim = kDimensions;
+  // More than kSvsMinLiveForRepairs stay live, so deletes queue repairs.
+  const size_t kKeys = 600;
   auto proto = CreateSVSVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
                                          data_model::SVS_COMPRESSION_NONE);
   auto index = VectorSVS<float>::Create(proto, attribute_identifier,
@@ -2455,8 +2456,9 @@ TEST_F(VectorSVSTest, LoadedIndexSendsSavedUnsentDeletes) {
 // Ids of deletes still waiting after a load are live in SVS, so keys added
 // before they drain get new ids, and the drain doesn't delete those keys.
 TEST_F(VectorSVSTest, KeysAddedBeforeTheDrainDontReuseUnsentIds) {
-  constexpr int kDim = 128;
-  const size_t kKeys = 1500;
+  constexpr int kDim = kDimensions;
+  // More than kSvsMinLiveForRepairs stay live, so deletes queue repairs.
+  const size_t kKeys = 600;
   auto proto = CreateSVSVectorIndexProto(kDim, data_model::DISTANCE_METRIC_L2,
                                          data_model::SVS_COMPRESSION_NONE);
   auto index = VectorSVS<float>::Create(proto, attribute_identifier,
