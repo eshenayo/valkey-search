@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <queue>
@@ -25,6 +26,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/time.h"
 #include "src/attribute_data_type.h"
 #include "src/index_schema.pb.h"
 #include "src/indexes/vector_base.h"
@@ -50,6 +52,41 @@ struct svs_threadpool_interface;
 }
 
 namespace valkey_search::indexes {
+
+// Compact once this many deleted slots are pending, whatever the index size.
+// With background repairs, a larger batch lengthens every compaction (which
+// blocks the index) without raising throughput, and a smaller one pays a
+// fixed per-pass cost more often.
+inline constexpr size_t kConsolidateDeleted = 1024;
+// At most this many deletes wait in SVS for a compaction (FINE_GRAIN); later
+// ones wait in unsent_deletes_ until a pass has reclaimed the earlier ones.
+// SVS's compaction takes every deleted slot, and a pass's cost grows faster
+// than the number of them when a large share of the graph is deleted at once
+// (a key expiry wave, a bulk delete), so metering the deletes keeps each pass
+// at the cost of a trigger's worth of scattered deletes. This is the largest
+// batch; each index adapts its own (NextDeletesPerPass).
+inline constexpr size_t kSvsDeletesPerPass = kConsolidateDeleted;
+// The smallest batch an index adapts down to.
+inline constexpr size_t kSvsMinDeletesPerPass = 64;
+// A compaction blocks its index, and a fork (BGSAVE, an AOF rewrite, a full
+// sync) waits for a running one on the main thread, so a pass should stay
+// within this. A longer one is counted (svs_compactions_over_target_count)
+// and logged, and halves the index's next batch.
+inline constexpr absl::Duration kSvsPassTarget = absl::Milliseconds(100);
+
+// The largest batch for an index whose graph holds `graph_nodes` vertices of
+// up to `max_degree` neighbors. Once more than about 1/max_degree of the graph
+// is deleted, the deleted vertices link up into one large region that SVS's
+// consolidation walks from every vertex it repairs, so a pass's cost grows
+// far faster than its size; a small index reaches that fraction with an
+// ordinary batch. Never below kSvsMinDeletesPerPass.
+size_t SizeCappedDeletesPerPass(size_t graph_nodes, size_t max_degree);
+
+// The batch of deletes for an index's next pass, after a pass of `batch`
+// deletes took `pass`: halved (down to kSvsMinDeletesPerPass) when the pass
+// ran over kSvsPassTarget; grown by an eighth (up to kSvsDeletesPerPass) when
+// it took at most half of it.
+size_t NextDeletesPerPass(size_t batch, absl::Duration pass);
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Threadpool vtable installed on every SVS builder: parallel_for runs on the
@@ -152,6 +189,9 @@ class VectorSVS : public VectorType<T>,
   using VectorType<T>::Init;
 
  public:
+  // True if `id` was deleted but not yet passed to SVS, so SVS still returns
+  // it and searches must skip it.
+  bool IsUnsentDelete(uint64_t id) const ABSL_LOCKS_EXCLUDED(label_mutex_);
   static absl::StatusOr<std::shared_ptr<VectorSVS<T>>> Create(
       const data_model::VectorIndex &vector_index_proto,
       absl::string_view attribute_identifier,
@@ -272,6 +312,18 @@ class VectorSVS : public VectorType<T>,
   bool DeleteFromSvs(uint64_t internal_id, size_t *deleted, svs_error_h err)
       ABSL_SHARED_LOCKS_REQUIRED(resize_mutex_)
           ABSL_LOCKS_EXCLUDED(repair_mutex_);
+  // Passes queued deletes to SVS while fewer than kSvsDeletesPerPass deleted
+  // slots wait for compaction (FINE_GRAIN only).
+  void SendUnsentDeletes() ABSL_LOCKS_EXCLUDED(resize_mutex_, label_mutex_);
+  // Records the unsent count (unsent_count_ and svs_deletes_waiting).
+  void SetUnsentCount(size_t n);
+  // The deletes the next pass may take: the adapted batch, capped by the
+  // index's size (SizeCappedDeletesPerPass).
+  size_t CurrentBatch() const ABSL_SHARED_LOCKS_REQUIRED(label_mutex_);
+  // The deleted slots, from deletes or modifies, that start a pass.
+  size_t ConsolidateTrigger() const ABSL_SHARED_LOCKS_REQUIRED(label_mutex_) {
+    return std::min(kConsolidateDeleted, CurrentBatch());
+  }
   // Runs and frees the queued repairs on the writer pool, under the reader
   // side of resize_mutex_.
   void DrainRepairs() ABSL_LOCKS_EXCLUDED(resize_mutex_, repair_mutex_);
@@ -354,6 +406,23 @@ class VectorSVS : public VectorType<T>,
   // consolidation can leave an extra entry, so it may over-count, never
   // under-count.
   mutable std::vector<uint64_t> deleted_ids_ ABSL_GUARDED_BY(label_mutex_);
+  // Deletes not yet passed to SVS (FINE_GRAIN only), oldest first. A
+  // compaction takes every slot deleted in SVS, and its cost grows faster
+  // than the number of them when many are deleted at once, so a delete waits
+  // here while kSvsDeletesPerPass deleted slots already wait for compaction;
+  // each pass then sends the next batch. The key is already gone from
+  // label_to_record_, and searches skip the id (IsUnsentDelete).
+  std::deque<uint64_t> unsent_deletes_ ABSL_GUARDED_BY(label_mutex_);
+  absl::flat_hash_set<uint64_t> unsent_ids_ ABSL_GUARDED_BY(label_mutex_);
+  // unsent_ids_.size(), read by searches without the lock. Set through
+  // SetUnsentCount, which keeps the server-wide gauge in step.
+  std::atomic<size_t> unsent_count_{0};
+  // This index's current batch (NextDeletesPerPass).
+  std::atomic<size_t> deletes_per_pass_{kSvsDeletesPerPass};
+  // Deletes that took room in the batch but aren't in deleted_ids_ yet (their
+  // SVS delete is running), so concurrent writers and sends don't all see the
+  // same room and overfill the batch.
+  size_t deletes_in_flight_ ABSL_GUARDED_BY(label_mutex_) = 0;
 
   friend class VectorSVSTestPeer;
 };

@@ -91,6 +91,10 @@ class Metrics {
     std::atomic<uint64_t> svs_duplicate_label_on_load_cnt{0};
     std::atomic<uint64_t> svs_conversions_cnt{0};
     std::atomic<uint64_t> svs_conversion_failures_cnt{0};
+    // SVS_VAMANA compaction passes that took longer than their target.
+    std::atomic<uint64_t> svs_compactions_over_target_cnt{0};
+    // Gauge: deletes waiting to be passed to SVS, over all indexes.
+    std::atomic<int64_t> svs_deletes_waiting{0};
     // Gauge: SVS_VAMANA indexes currently loaded without their storage.
     std::atomic<int64_t> svs_unavailable_indexes{0};
     std::atomic<uint64_t> coordinator_server_get_global_metadata_success_cnt{0};

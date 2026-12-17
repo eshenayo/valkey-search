@@ -383,6 +383,10 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
                                        abs=1e-5)
 
         client.hset(f"s:{len(docs) - 1}", mapping={"v": _fp32(docs[-1])})
+        # The conversion runs in the background; score only once it's done.
+        waiters.wait_for_equal(
+            lambda: _v_index(client, "sq8")["algorithm"]["compression_pending"],
+            0, timeout=10)
         # SQ8's own scores, with the re-rank off.
         client.config_set("search.svs-sq8-rerank-candidates", "0")
         try:
