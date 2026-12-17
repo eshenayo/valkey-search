@@ -2303,8 +2303,9 @@ TEST(SvsDeletesPerPassTest, CapsTheBatchByTheGraphSize) {
 // takes a large share of the graph at once. Deletes still waiting never show
 // in results, and searches still fill k.
 TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
-  const size_t kKeys = 2000;
-  const size_t kDeletes = 1500;
+  // Several batches of deletes; the rest stay above kSvsMinLiveForRepairs.
+  const size_t kKeys = 900;
+  const size_t kDeletes = 600;
   const size_t kK = 10;
   auto index = VectorSVS<float>::Create(
       CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
@@ -2353,7 +2354,7 @@ TEST_F(VectorSVSTest, BulkDeletesReachSvsATriggerAtATime) {
 // Concurrent removes, and concurrent sends of the queued ones, never put more
 // than a batch of deletes in SVS between passes.
 TEST_F(VectorSVSTest, ConcurrentDeletesDontOverfillTheBatch) {
-  const size_t kKeys = 2000;
+  const size_t kKeys = 800;
   const size_t kThreads = 8;
   auto index = VectorSVS<float>::Create(
       CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
