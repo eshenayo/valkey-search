@@ -268,6 +268,7 @@ class VectorSVS : public VectorType<T>,
   // FINE_GRAIN index it queues SVS's follow-up repair of the deleted slot's
   // incoming edges (svs_task_create_points_deletion), which DrainRepairs runs
   // in the background; otherwise it is a plain svs_index_dynamic_delete_points.
+  // A small index skips the repair (kSvsMinLiveForRepairs).
   bool DeleteFromSvs(uint64_t internal_id, size_t *deleted, svs_error_h err)
       ABSL_SHARED_LOCKS_REQUIRED(resize_mutex_)
           ABSL_LOCKS_EXCLUDED(repair_mutex_);

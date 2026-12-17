@@ -241,6 +241,12 @@ uint64_t RecordHash(const VectorRecord& record, size_t bytes) {
 // blocks the index) without raising throughput, and a smaller one pays a
 // fixed per-pass cost more often.
 constexpr size_t kConsolidateDeleted = 1024;
+// Below this many live vectors, deletes skip SVS's per-delete repair and leave
+// the slot for compaction, which consolidates the whole graph. On a graph of a
+// few dozen vectors, the repairs followed by a compaction can leave a live
+// vector with no incoming edge, so no search finds it again. A graph this
+// small costs compaction little to consolidate.
+constexpr size_t kSvsMinLiveForRepairs = 256;
 // svs_index_build_dynamic_ex rejects a block size that is not a power of two,
 // while the stream load rounds one down silently; keep the two paths agreeing.
 static_assert(std::has_single_bit(kSvsBlockSizeBytes) &&
@@ -1559,7 +1565,11 @@ bool VectorSVS<T>::DeleteFromSvs(uint64_t internal_id, size_t* deleted,
   svs_task_h task =
       svs_task_create_points_deletion(svs_index_, &id, 1, deleted, err);
   if (task == nullptr) return false;
-  if (*deleted == 0) {
+  size_t live = 0;
+  if (*deleted == 0 ||
+      (svs_index_get_size(svs_index_, &live, nullptr) &&
+       live < kSvsMinLiveForRepairs)) {
+    // Dropping the task keeps the delete; compaction consolidates the slot.
     svs_task_drop(task);
     return true;
   }

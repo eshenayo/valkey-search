@@ -1973,11 +1973,39 @@ TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
   EXPECT_TRUE(result->empty());
 }
 
+// A small index leaves its deleted slots to compaction instead of queuing
+// SVS's per-delete repair; a larger one queues the repair.
+TEST_F(VectorSVSTest, SmallIndexSkipsPerDeleteRepairs) {
+  auto pending_after_one_delete = [&](size_t keys) {
+    auto index = VectorSVS<float>::Create(
+        CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                  data_model::SVS_COMPRESSION_NONE),
+        attribute_identifier, attribute_data_type, 0);
+    CHECK(index.ok());
+    auto vectors = DeterministicallyGenerateVectors(keys, kDimensions, 5.0);
+    for (size_t i = 0; i < keys; ++i) {
+      CHECK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                           VectorToStr(vectors[i]))
+                .ok());
+    }
+    CHECK((*index)
+              ->RemoveRecord(IndexToKey(0), indexes::DeletionType::kRecord)
+              .ok());
+    // No writer pool here, so nothing drains the queue before it is read.
+    EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 1u);
+    return VectorSVSTestPeer::PendingRepairs(**index);
+  };
+  EXPECT_EQ(pending_after_one_delete(5), 0u);
+  EXPECT_EQ(pending_after_one_delete(300), 1u);
+}
+
 // Deleting every key frees the SVS handle, so an emptied index holds no SVS
 // memory or deleted slots, even when the last deletes stay below the
 // consolidation trigger. The next add builds a new handle.
 TEST_F(VectorSVSTest, EmptiedIndexReleasesItsHandle) {
-  const size_t kKeys = 100;  // below the 1024 consolidation trigger
+  // Below the 1024 consolidation trigger; above kSvsMinLiveForRepairs, so
+  // the first deletes queue repairs.
+  const size_t kKeys = 300;
   auto index = VectorSVS<float>::Create(
       CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
                                 data_model::SVS_COMPRESSION_NONE),
