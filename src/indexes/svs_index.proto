@@ -54,4 +54,7 @@ message SVSIndexHeader {
   // queued when a BGSAVE forked), so its replayed change must reach SVS.
   repeated uint64 record_hash_ids = 10;
   repeated fixed64 record_hashes = 11;
+  // Ids deleted from the keyspace but not yet passed to SVS: the payload
+  // still holds them as live vectors, so a load passes them to SVS.
+  repeated uint64 unsent_delete_ids = 12;
 }

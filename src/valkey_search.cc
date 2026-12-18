@@ -663,6 +663,18 @@ static vmsdk::info_field::Integer svs_conversion_failures_count(
       return Metrics::GetStats().svs_conversion_failures_cnt;
     }));
 
+static vmsdk::info_field::Integer svs_compactions_over_target_count(
+    "svs", "svs_compactions_over_target_count",
+    vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {
+      return Metrics::GetStats().svs_compactions_over_target_cnt;
+    }));
+
+static vmsdk::info_field::Integer svs_deletes_waiting(
+    "svs", "svs_deletes_waiting",
+    vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {
+      return Metrics::GetStats().svs_deletes_waiting;
+    }));
+
 static vmsdk::info_field::Integer svs_unavailable_indexes(
     "svs", "svs_unavailable_indexes",
     vmsdk::info_field::IntegerBuilder().App().Computed([]() -> long long {

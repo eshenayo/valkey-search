@@ -264,8 +264,7 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
 
     def test_ft_info_reports_deleted_slots(self):
         """FT.INFO deleted_slots counts deleted vectors whose slots SVS
-        still holds. A SAVE keeps them with the prebuilt C API (SVS with
-        #470); the source SVS pin consolidates them away."""
+        still holds; a SAVE keeps them."""
         client: Valkey = self.server.get_new_client()
         self._create_default_index(client)
 
@@ -277,8 +276,7 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         client.delete("doc:2", "doc:5")
         assert deleted_slots() == 2
         client.execute_command("SAVE")
-        prebuilt = int(client.info("SEARCH").get("search_svs_c_api_prebuilt", 0))
-        assert deleted_slots() == (2 if prebuilt else 0)
+        assert deleted_slots() == 2
 
     def test_knn_returns_correct_neighbors_and_distances(self):
         """L2 distances are exact for a small deterministic axis-aligned set."""
@@ -406,6 +404,10 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
                                        abs=1e-5)
 
         client.hset(f"s:{len(docs) - 1}", mapping={"v": _fp32(docs[-1])})
+        # The conversion runs in the background; score only once it's done.
+        waiters.wait_for_equal(
+            lambda: _v_index(client, "sq8")["algorithm"]["compression_pending"],
+            0, timeout=10)
         # SQ8's own scores, with the re-rank off.
         client.config_set("search.svs-sq8-rerank-candidates", "0")
         try:
