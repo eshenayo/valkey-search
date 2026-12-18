@@ -4,18 +4,19 @@ add_subdirectory(hnswlib)
 add_subdirectory(snowball)
 add_subdirectory(icu)
 
-# SVS C API, x86_64 Linux only; elsewhere vector_svs.cc compiles as a stub.
-# Default: compile the public C API from the svs submodule (no LVQ/LeanVec).
+# SVS C API, x86_64 and aarch64 Linux only; elsewhere vector_svs.cc compiles
+# as a stub. Default: compile the public C API from the svs submodule (no
+# LVQ/LeanVec). The prebuilt archive is x86_64 only.
 # SVS_C_API_PREBUILT links the proprietary prebuilt archive instead. The C ABI
 # is identical in both, so LVQ/LeanVec availability is probed at runtime.
 option(SVS_C_API_PREBUILT
        "Link the prebuilt SVS C API (LVQ/LeanVec) instead of compiling third_party/svs" OFF)
 # TODO: switch to a versioned release once one ships svs-c-api-no-omp.
 set(SVS_C_API_URL
-    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-12-02-232.tar.gz"
+    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-12-17-313.tar.gz"
     CACHE STRING "Prebuilt SVS C API tarball: a release URL or a local path")
 set(SVS_C_API_URL_HASH
-    "SHA256=123b64122a133f055ce542e5401bb24894439888790ef4fbb017995fe1e18faf"
+    "SHA256=755768e767b0b30f9bd0d60131a076d6773de5d58592acd416b7d01cda5941f5"
     CACHE STRING "Hash of SVS_C_API_URL; empty skips verification")
 # Every SVS C API function the module calls; keep in sync with src/indexes.
 set(SVS_C_API_REQUIRED_ENTRY_POINTS
@@ -38,11 +39,12 @@ set(SVS_C_API_REQUIRED_ENTRY_POINTS
     svs_storage_create_leanvec_trained svs_storage_create_lvq
     svs_storage_create_simple svs_storage_create_sq svs_storage_free)
 
+if(SVS_C_API_PREBUILT AND NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
+    AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
+  message(FATAL_ERROR "The prebuilt SVS C API requires x86_64 Linux")
+endif()
 if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux"
-        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$"))
-  if(SVS_C_API_PREBUILT)
-    message(FATAL_ERROR "The prebuilt SVS C API requires x86_64 Linux")
-  endif()
+        AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64|aarch64|arm64)$"))
   message(STATUS "SVS C API: unavailable on this platform")
   return()
 endif()

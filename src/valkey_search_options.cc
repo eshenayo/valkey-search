@@ -9,9 +9,13 @@
 #include <string_view>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
+#include "src/indexes/svs_limits.h"
 #include "valkey_search.h"
 #include "version.h"
 #include "vmsdk/src/concurrency.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/module_config.h"
 #include "vmsdk/src/thread_pool.h"
 
@@ -84,6 +88,17 @@ static auto cursor_max_count =
                           INT64_MAX)              // max
         .Build();
 
+/// Register the "--max-regex-pattern-bytes" flag. The longest REGEX pattern
+/// (in bytes) accepted by FT._LIST.
+constexpr absl::string_view kMaxRegexPatternBytesConfig{
+    "max-regex-pattern-bytes"};
+static auto max_regex_pattern_bytes =
+    config::NumberBuilder(kMaxRegexPatternBytesConfig,  // name
+                          1024,                         // default
+                          1,                            // min
+                          1 << 20)                      // max
+        .Build();
+
 /// Register the "--cursor-max-idle-ms" flag. The largest MAXIDLE accepted by
 /// WITHCURSOR.
 constexpr absl::string_view kCursorMaxIdleMsConfig{"cursor-max-idle-ms"};
@@ -146,6 +161,20 @@ static auto svs_maintenance_threads =
                           kMaxThreadsCount)              // max
         .Build();
 
+/// Register the "--svs-sq8-rerank-candidates" flag: on a converted
+/// SVS_VAMANA SQ8 index, a KNN search asks SVS for this many candidates, or k
+/// if larger, and re-ranks them with exact distances from the stored vectors
+/// before returning the top k. 0 turns it off. At most the SVS search window
+/// bound, since the search window is raised to the candidate count.
+constexpr absl::string_view kSvsSq8RerankCandidatesConfig{
+    "svs-sq8-rerank-candidates"};
+static auto svs_sq8_rerank_candidates =
+    config::NumberBuilder(kSvsSq8RerankCandidatesConfig,     // name
+                          20,                                // default
+                          0,                                 // min
+                          indexes::kMaxSVSSearchWindowSize)  // max
+        .Build();
+
 /// Register the "--utility-threads" flag. Controls the utility thread pool
 constexpr absl::string_view kUtilityThreadsConfig{"utility-threads"};
 static auto utility_threads_count =
@@ -197,6 +226,20 @@ constexpr absl::string_view kHNSWValidationEnable{"hnsw-validation-enable"};
 static auto hnsw_validation_enable =
     config::BooleanBuilder(kHNSWValidationEnable, true)  // default true
         .Dev()
+        .Build();
+
+/// Allocate HNSW / FLAT vector index memory (graph and vector storage) in
+/// units of transparent huge pages.
+/// Takes effect only when the server provides the external memory accounting
+/// APIs (Valkey 9.2+), and only for memory allocated after the change. Huge
+/// pages are best effort: with the host THP mode set to "always", Valkey
+/// disables THP for the process unless "disable-thp no" is set.
+constexpr absl::string_view kVectorChunkHugePages{"vector-chunk-huge-pages"};
+static auto vector_chunk_huge_pages =
+    config::BooleanBuilder(kVectorChunkHugePages, true)  // default true
+        .WithModifyCallback([](auto new_value) {
+          vmsdk::SetHugePageAllocationEnabled(new_value);
+        })
         .Build();
 
 // Register an enumerator for the log level
@@ -304,6 +347,12 @@ constexpr absl::string_view kSearchResultBackgroundCleanup{
     "search-result-background-cleanup"};
 static config::Boolean search_result_background_cleanup(
     kSearchResultBackgroundCleanup, false);
+
+/// Enable background shard reply
+/// If set to true, a shard sends its fanout reply from a reader thread once the
+/// main thread has fetched the content, instead of from the main thread.
+constexpr absl::string_view kBackgroundShardReply{"background-shard-reply"};
+static config::Boolean background_shard_reply(kBackgroundShardReply, true);
 
 /// Configure the weight for high priority tasks in thread pools (0-100)
 /// Low priority weight = 100 - high_priority_weight
@@ -565,13 +614,13 @@ static auto fanout_uniformity_min_index_size =
 /// for async fanout operations (minimum number of targets to use async)
 constexpr absl::string_view kAsyncFanoutThresholdConfig{
     "async-fanout-threshold"};
-constexpr uint32_t kDefaultAsyncFanoutThreshold{30};     // 30 targets
+constexpr uint32_t kDefaultAsyncFanoutThreshold{1};      // 1 target
 constexpr uint32_t kMinimumAsyncFanoutThreshold{1};      // At least 1 target
 constexpr uint32_t kMaximumAsyncFanoutThreshold{10000};  // Max 10k targets
 static auto async_fanout_threshold =
     vmsdk::config::NumberBuilder(
         kAsyncFanoutThresholdConfig,   // name
-        kDefaultAsyncFanoutThreshold,  // default threshold (30)
+        kDefaultAsyncFanoutThreshold,  // default threshold (1)
         kMinimumAsyncFanoutThreshold,  // min threshold (1)
         kMaximumAsyncFanoutThreshold)  // max threshold (10k)
         .Build();
@@ -589,10 +638,10 @@ static auto rax_target_mutex_pool_size =
         .Build();
 
 /// Register the "--max-nonvector-search-results-fetched" flag. Controls the
-/// maximum number of results to fetch in background threads before content
-/// fetching on non-vector (numeric/tag/text) query paths. This controls
-/// potential OOM by limiting the result set size before expensive content
-/// fetching from the keyspace.
+/// maximum number of results retained in background threads before content
+/// fetching on non-vector (numeric/tag/text/VECTOR_RANGE) query paths. This
+/// controls potential OOM by limiting the result set size before expensive
+/// content fetching from the keyspace.
 /// Note: If queries use LIMIT with a large offset (e.g., LIMIT offset count
 /// where offset + count exceeds this value), consider increasing this config
 /// to ensure all paginated results are accessible.
@@ -652,6 +701,10 @@ vmsdk::config::Number &GetWriterThreadCount() {
 
 vmsdk::config::Number &GetSvsMaintenanceThreads() {
   return dynamic_cast<vmsdk::config::Number &>(*svs_maintenance_threads);
+}
+
+vmsdk::config::Number &GetSvsSq8RerankCandidates() {
+  return dynamic_cast<vmsdk::config::Number &>(*svs_sq8_rerank_candidates);
 }
 
 vmsdk::config::Number &GetUtilityThreadCount() {
@@ -735,6 +788,10 @@ const vmsdk::config::Boolean &GetSearchResultBackgroundCleanup() {
       search_result_background_cleanup);
 }
 
+const vmsdk::config::Boolean &GetBackgroundShardReply() {
+  return static_cast<vmsdk::config::Boolean &>(background_shard_reply);
+}
+
 vmsdk::config::Number &GetHighPriorityWeight() {
   return dynamic_cast<vmsdk::config::Number &>(*high_priority_weight);
 }
@@ -762,6 +819,10 @@ vmsdk::config::Number &GetMaxTermExpansions() {
 
 vmsdk::config::Number &GetCursorMaxCount() {
   return dynamic_cast<vmsdk::config::Number &>(*cursor_max_count);
+}
+
+vmsdk::config::Number &GetMaxRegexPatternBytes() {
+  return dynamic_cast<vmsdk::config::Number &>(*max_regex_pattern_bytes);
 }
 
 vmsdk::config::Number &GetCursorMaxIdleMs() {
@@ -920,9 +981,40 @@ config::Version &GetEmulateRelease() {
   return dynamic_cast<config::Version &>(*emulate_release_config);
 }
 
+thread_local vmsdk::ValkeyVersion ScopedMinimumRelease::minimum_{0, 0, 0};
+
 bool EnabledInVersion(vmsdk::ValkeyVersion version) {
-  return GetEmulateRelease().GetValue() >= version;
+  return version <= ScopedMinimumRelease::Minimum() ||
+         GetEmulateRelease().GetValue() >= version;
 }
+
+std::map<std::string, std::atomic<long long>> CompatibilityUsageMap;
+
+// Serializes inserts into CompatibilityUsageMap against each other and against
+// the INFO walk below. Increments of an existing entry do not take it.
+static absl::Mutex compatibility_usage_mutex;
+
+std::map<std::string, std::atomic<long long>>::iterator
+RegisterCompatibilityUsage(absl::string_view label) {
+  absl::MutexLock lock(&compatibility_usage_mutex);
+  return CompatibilityUsageMap.try_emplace(std::string(label), 0).first;
+}
+
+static vmsdk::info_field::String compatibility_usage(
+    "compatibility", "compatibility_usage",
+    vmsdk::info_field::StringBuilder().App().ComputedString(
+        []() -> std::string {
+          absl::MutexLock lock(&compatibility_usage_mutex);
+          std::string result;
+          for (const auto &[label, count] : CompatibilityUsageMap) {
+            if (!result.empty()) {
+              result += ',';
+            }
+            absl::StrAppend(&result, label, "=",
+                            count.load(std::memory_order_relaxed));
+          }
+          return result;
+        }));
 
 }  // namespace options
 }  // namespace valkey_search

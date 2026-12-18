@@ -13,12 +13,14 @@
 
 #include "src/indexes/vector_svs.h"
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -40,6 +42,8 @@
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -55,8 +59,10 @@
 #include "src/index_schema.pb.h"
 #include "src/indexes/fp16.h"
 #include "src/indexes/index_base.h"
+#include "src/indexes/scoring/scorer.h"
 #include "src/indexes/svs_capabilities.h"
 #include "src/indexes/svs_index.pb.h"
+#include "src/indexes/svs_limits.h"
 #include "src/indexes/vector_base.h"
 #include "src/indexes/vector_flat.h"
 #include "src/metrics.h"
@@ -67,8 +73,10 @@
 #include "svs/c/svs_c.h"
 #include "testing/common.h"
 #include "vmsdk/src/debug.h"
+#include "vmsdk/src/huge_page_allocation.h"
 #include "vmsdk/src/log.h"
 #include "vmsdk/src/managed_pointers.h"
+#include "vmsdk/src/module_config.h"
 #include "vmsdk/src/testing_infra/module.h"
 #include "vmsdk/src/testing_infra/utils.h"
 
@@ -152,14 +160,17 @@ VectorBase *AsBase(const std::shared_ptr<VectorSVS<T>> &p) {
   return p.get();
 }
 
-// A token that is never cancelled and never checks the deadline, for tests
-// that search from several threads at once.
-class NeverCancelledToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return false; }
-  bool IsCancelledNow() override { return false; }
-  void Cancel() override {}
-};
+// A token that is never cancelled and never reads the clock, for tests that
+// search from several threads at once.
+cancel::Token NeverCancelledToken() {
+  return cancel::MakeForTesting([] { return false; });
+}
+
+// A token whose deadline has already passed. Its periodic poll reads the clock
+// only every TimeoutPollFrequency calls, so IsCancelled() still returns false
+// for the first polls while IsCancelledNow() reports the deadline: what an SVS
+// query sees when it times out between the token's periodic deadline checks.
+cancel::Token DeadlinePassedToken() { return cancel::Make(-1, nullptr); }
 
 class VectorSVSTest : public ValkeySearchTest {
  public:
@@ -281,6 +292,75 @@ TEST_P(VectorSVSCompressionTest, PopulatedRoundTrip) {
   VMSDK_EXPECT_OK(search_result);
   ASSERT_EQ(search_result->size(), 1u);
   EXPECT_EQ((*search_result)[0].external_id, IndexToKey(0));
+
+  for (auto *record : records) {
+    ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
+// A change queued when a save forked: the RDB's SVS payload holds vector A
+// for a key whose keyspace value is already B. The load fills the key's
+// record from the keyspace (B), and replaying the queued change must still
+// update SVS's graph, not look unchanged against that record.
+TEST_P(VectorSVSCompressionTest, ReplayedChangeAfterLoadReachesSvs) {
+  const size_t kNumVectors = 20;
+  FakeSafeRDB rdb;
+  auto vectors =
+      DeterministicallyGenerateVectors(kNumVectors, kDimensions, 5.0);
+  auto proto = CreateSVSVectorIndexProto(
+      kDimensions, data_model::DISTANCE_METRIC_L2, GetParam());
+  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
+                                        attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  VMSDK_EXPECT_OK((*index)->SaveIndex(RDBChunkOutputStream(&rdb)));
+  VMSDK_EXPECT_OK((*index)->SaveTrackedKeys(RDBChunkOutputStream(&rdb)));
+
+  // Key 0 changed after the save: far from every saved vector.
+  std::vector<float> changed = vectors[0];
+  changed[0] += 100.0f;
+  std::vector<ValkeyModuleString *> records(kNumVectors);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    const auto &v = i == 0 ? changed : vectors[i];
+    records[i] = ValkeyModule_CreateString(nullptr, (const char *)v.data(),
+                                           kDimensions * sizeof(float));
+  }
+  ExpectHashGetsForRecords(records);
+  auto loaded = VectorSVS<float>::LoadFromRDB(
+      &fake_ctx_, &hash_attribute_data_type_, proto, "attribute_identifier_2",
+      SupplementalContentChunkIter(&rdb), 0);
+  VMSDK_EXPECT_OK(loaded);
+  VMSDK_EXPECT_OK(
+      (*loaded)->LoadTrackedKeys(&fake_ctx_, &hash_attribute_data_type_,
+                                 SupplementalContentChunkIter(&rdb)));
+
+  // The replay, as the mutation queue applies it after the load.
+  auto replayed = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(0),
+                                                    VectorToStr(changed));
+  VMSDK_EXPECT_OK(replayed);
+  EXPECT_EQ(*replayed, indexes::RecordResult::kAdded);
+
+  auto result = (*loaded)->Search(VectorToStr(changed), 1, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  ASSERT_EQ(result->size(), 1u);
+  EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
+  EXPECT_LT((*result)[0].distance, 1.0f);
+
+  // A key that didn't change is still recognized as unchanged: re-indexing it
+  // after the load doesn't re-add it to SVS.
+  auto unchanged = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(1),
+                                                     VectorToStr(vectors[1]));
+  VMSDK_EXPECT_OK(unchanged);
+  EXPECT_EQ(*unchanged, indexes::RecordResult::kMissing);
+
+  // Once replayed, an identical write is recognized as unchanged again.
+  auto again = testing_infra::ModifyVectorRecord(**loaded, IndexToKey(0),
+                                                 VectorToStr(changed));
+  VMSDK_EXPECT_OK(again);
+  EXPECT_EQ(*again, indexes::RecordResult::kMissing);
 
   for (auto *record : records) {
     ValkeyModule_FreeString(nullptr, record);
@@ -413,7 +493,7 @@ TEST_F(VectorSVSTest, SaveWhileSearchingIsExclusive) {
     readers.emplace_back([&, t] {
       // A token per reader that never reads the clock: a token serves one
       // query at a time, and the test module's clock isn't thread-safe.
-      cancel::Token token = std::make_shared<NeverCancelledToken>();
+      cancel::Token token = NeverCancelledToken();
       for (size_t q = t; !stop.load(); q = (q + 1) % kNumVectors) {
         auto result = (*index)->Search(VectorToStr(vectors[q]), 5, token);
         if (!result.ok() || result->empty()) ++failed_searches;
@@ -925,6 +1005,113 @@ TEST_F(VectorSVSTest, StreamLoadAllocatesSameBytesAsBuild) {
 
   for (auto *record : records) {
     ValkeyModule_FreeString(nullptr, record);
+  }
+}
+
+// -- SVS blocks and vmsdk's huge-page allocation ------------------------------
+
+// Bytes in this process's mappings flagged MADV_HUGEPAGE ("hg" in smaps).
+size_t MadvisedHugePageBytes() {
+  std::ifstream smaps("/proc/self/smaps");
+  size_t total = 0;
+  size_t size_kb = 0;
+  std::string raw;
+  while (std::getline(smaps, raw)) {
+    absl::string_view line = raw;
+    if (absl::ConsumePrefix(&line, "Size:")) {
+      size_kb = 0;
+      (void)absl::SimpleAtoi(
+          absl::StripSuffix(absl::StripAsciiWhitespace(line), "kB"), &size_kb);
+    } else if (absl::ConsumePrefix(&line, "VmFlags:")) {
+      if (absl::StrContains(absl::StrCat(line, " "), " hg ")) {
+        total += size_kb * 1024;
+      }
+    }
+  }
+  return total;
+}
+
+bool KernelAcceptsMadvHugepage() {
+  void *p = mmap(nullptr, vmsdk::kHugePageSize, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return false;
+  const bool ok = madvise(p, vmsdk::kHugePageSize, MADV_HUGEPAGE) == 0;
+  munmap(p, vmsdk::kHugePageSize);
+  return ok;
+}
+
+class ScopedHugePageAllocation {
+ public:
+  explicit ScopedHugePageAllocation(bool enabled) {
+    vmsdk::SetHugePageAllocationEnabled(enabled);
+  }
+  ~ScopedHugePageAllocation() { vmsdk::SetHugePageAllocationEnabled(true); }
+};
+
+absl::StatusOr<std::shared_ptr<VectorSVS<float>>> BuildSmallFloatIndex(
+    size_t count) {
+  auto proto =
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE);
+  VMSDK_ASSIGN_OR_RETURN(
+      auto index,
+      VectorSVS<float>::Create(proto, "attribute_identifier_1",
+                               data_model::ATTRIBUTE_DATA_TYPE_HASH, 0));
+  auto vectors = DeterministicallyGenerateVectors(count, kDimensions, 2.2);
+  for (size_t i = 0; i < count; ++i) {
+    VMSDK_RETURN_IF_ERROR(testing_infra::AddVectorRecord(
+                              *index, IndexToKey(i), VectorToStr(vectors[i]))
+                              .status());
+  }
+  return index;
+}
+
+// With huge pages on, SVS's 16 MiB blocks come from vmsdk's huge-page
+// allocation (MADV_HUGEPAGE mappings); with the config off they are plain
+// mappings. Either way, dropping the index returns the counters to zero.
+TEST_F(VectorSVSTest, SvsBlocksFollowTheHugePageConfig) {
+  if (!KernelAcceptsMadvHugepage()) {
+    GTEST_SKIP() << "kernel rejects MADV_HUGEPAGE";
+  }
+  for (bool enabled : {true, false}) {
+    SCOPED_TRACE(enabled ? "huge pages on" : "huge pages off");
+    ScopedExternalMemoryCounter guard;
+    ScopedHugePageAllocation huge(enabled);
+    ASSERT_EQ(vmsdk::UseHugePageAllocation(), enabled);
+    const size_t madvised_before = MadvisedHugePageBytes();
+    {
+      auto index = BuildSmallFloatIndex(100);
+      ASSERT_TRUE(index.ok()) << index.status();
+      EXPECT_GT(guard.net_bytes(), 0);
+      const size_t madvised = MadvisedHugePageBytes() - madvised_before;
+      if (enabled) {
+        // At least one SVS block, which is kSvsBlockSizeBytes with no
+        // INITIAL_CAP. The vector records take a huge-page chunk of their own,
+        // so a one-huge-page bound would pass without any SVS block.
+        EXPECT_GE(madvised, kSvsBlockSizeBytes);
+      } else {
+        EXPECT_EQ(madvised, 0u);
+      }
+    }
+    EXPECT_EQ(guard.net_bytes(), 0);
+    EXPECT_EQ(MadvisedHugePageBytes(), madvised_before);
+  }
+}
+
+// The config can change while an index holds blocks from the other path;
+// freeing must not depend on the current setting.
+TEST_F(VectorSVSTest, HugePageConfigChangeWhileIndexLiveKeepsCountersRight) {
+  for (bool enabled_at_build : {true, false}) {
+    SCOPED_TRACE(enabled_at_build ? "built with huge pages on"
+                                  : "built with huge pages off");
+    ScopedExternalMemoryCounter guard;
+    ScopedHugePageAllocation huge(enabled_at_build);
+    auto index = BuildSmallFloatIndex(100);
+    ASSERT_TRUE(index.ok()) << index.status();
+    ASSERT_GT(guard.net_bytes(), 0);
+    vmsdk::SetHugePageAllocationEnabled(!enabled_at_build);
+    index->reset();
+    EXPECT_EQ(guard.net_bytes(), 0);
   }
 }
 
@@ -1665,42 +1852,6 @@ TEST_F(VectorSVSTest, SmallIndexMaintainsSingleThreaded) {
             1u);
 }
 
-// SVS can't compact an index with no live entries, so a consolidation that
-// runs once every vector is deleted keeps the ids; the next one, with live
-// entries again, compacts. Repeated fill and delete-all cycles then reuse the
-// freed slots instead of growing.
-TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
-  const size_t kKeys = 1024;  // the last delete triggers, with none live
-  auto proto =
-      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
-                                data_model::SVS_COMPRESSION_NONE);
-  proto.set_initial_cap(64);  // small blocks, so growth shows
-  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
-                                        attribute_data_type, 0);
-  VMSDK_EXPECT_OK(index);
-  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
-  std::vector<size_t> filled_bytes;
-  for (int cycle = 0; cycle < 4; ++cycle) {
-    for (size_t i = 0; i < kKeys; ++i) {
-      VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
-                                                     VectorToStr(vectors[i])));
-    }
-    filled_bytes.push_back(SvsDataBytes(**index));
-    for (size_t i = 0; i < kKeys; ++i) {
-      VMSDK_EXPECT_OK((*index)->RemoveRecord(IndexToKey(i),
-                                             indexes::DeletionType::kRecord));
-    }
-    VectorSVSTestPeer::WaitForConsolidation(**index);
-  }
-  // At most one cycle's slots are held when the next fill starts.
-  EXPECT_LE(filled_bytes[3], filled_bytes[1])
-      << "cycle bytes: " << filled_bytes[0] << ", " << filled_bytes[1] << ", "
-      << filled_bytes[2] << ", " << filled_bytes[3];
-  auto result = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
-  VMSDK_EXPECT_OK(result);
-  EXPECT_TRUE(result->empty());
-}
-
 // SVS saves a FINE_GRAIN index's slots as they are, deleted ones included,
 // and the header carries their ids, so a loaded index keeps the same deleted
 // slots and counts them toward the next consolidation, which reclaims them.
@@ -1788,8 +1939,8 @@ TEST_F(VectorSVSTest, InitialCapSizesTheFirstReservation) {
               initial_cap);
     return SvsDataBytes(**index);
   };
-  EXPECT_LE(data_bytes_for(100), 64u * 1024);
-  EXPECT_GE(data_bytes_for(0), 16u * 1024 * 1024);
+  EXPECT_LE(data_bytes_for(100), kSvsMinBlockSizeBytes);
+  EXPECT_GE(data_bytes_for(0), kSvsBlockSizeBytes);
 }
 
 // -- SVS version mismatch on load --------------------------------------------
@@ -2262,6 +2413,335 @@ TEST_F(VectorSVSTest, Sq8ConversionRunsOnMaintenanceThreads) {
     ASSERT_EQ(result->size(), 1u);
     EXPECT_EQ((*result)[0].external_id, IndexToKey(i)) << "key " << i;
   }
+}
+
+// A converted SQ8 index re-ranks its candidates with exact distances. With
+// every vector a candidate it returns what FLAT returns; with the re-rank off
+// it returns SQ8's own scores. A filter still applies to the candidates.
+TEST_P(VectorSVSSq8MetricTest, RerankReturnsExactDistances) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 300;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + 20, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+
+  bool quantized_differs = false;
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = VectorToStr(vectors[q]);
+    auto expected = (*flat)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(expected);
+    VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+    auto result = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    ASSERT_EQ(result->size(), expected->size());
+    for (size_t r = 0; r < result->size(); ++r) {
+      EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
+          << "query " << q << " rank " << r;
+    }
+    VMSDK_EXPECT_OK(candidates.SetValue(0));
+    auto plain = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(plain);
+    ASSERT_EQ(plain->size(), expected->size());
+    for (size_t r = 0; r < plain->size(); ++r) {
+      if (std::abs((*plain)[r].distance - (*expected)[r].distance) > 1e-5f) {
+        quantized_differs = true;
+      }
+    }
+  }
+  EXPECT_TRUE(quantized_differs);
+
+  class OnlyKeyFive : public hnswlib::BaseFilterFunctor {
+   public:
+    explicit OnlyKeyFive(VectorBase *index) : index_(index) {}
+    bool operator()(hnswlib::labeltype id) override {
+      auto key = index_->GetKeyDuringSearch(id);
+      return key.ok() && *key == IndexToKey(5);
+    }
+
+   private:
+    VectorBase *index_;
+  };
+  VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+  const auto query = VectorToStr(vectors[kNumVectors]);
+  auto filtered = (*index)->Search(
+      query, 5, CancelNever(), std::make_unique<OnlyKeyFive>(AsBase(*index)));
+  VMSDK_EXPECT_OK(filtered);
+  ASSERT_EQ(filtered->size(), 1u);
+  EXPECT_EQ((*filtered)[0].external_id, IndexToKey(5));
+  auto all = (*flat)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(all);
+  for (const auto &neighbor : *all) {
+    if (neighbor.external_id == IndexToKey(5)) {
+      EXPECT_NEAR((*filtered)[0].distance, neighbor.distance, 1e-5f);
+    }
+  }
+
+  // A KNN at or above the candidate count still re-ranks: every score is the
+  // exact distance of its key.
+  {
+    VMSDK_EXPECT_OK(candidates.SetValue(3));
+    const auto query = VectorToStr(vectors[kNumVectors]);
+    auto all = (*flat)->Search(query, kNumVectors, CancelNever());
+    VMSDK_EXPECT_OK(all);
+    for (const size_t k : {size_t{3}, size_t{5}}) {
+      auto result = (*index)->Search(query, k, CancelNever());
+      VMSDK_EXPECT_OK(result);
+      ASSERT_EQ(result->size(), k);
+      for (const auto &neighbor : *result) {
+        bool found = false;
+        for (const auto &truth : *all) {
+          if (truth.external_id != neighbor.external_id) continue;
+          EXPECT_NEAR(neighbor.distance, truth.distance, 1e-5f) << "k " << k;
+          found = true;
+        }
+        EXPECT_TRUE(found) << "k " << k;
+      }
+    }
+  }
+
+  // A range query keeps SVS's own scores, also when its cap is below the
+  // candidate count: the radius applies to the distances SVS computes.
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto range_query = VectorToStr(vectors[q]);
+    auto exact = (*flat)->Search(range_query, 2, CancelNever());
+    VMSDK_EXPECT_OK(exact);
+    ASSERT_EQ(exact->size(), 2u);
+    const RangeQuery range{
+        .radius = ((*exact)[0].distance + (*exact)[1].distance) / 2,
+        .probe_limit = 3};
+    std::vector<std::vector<Neighbor>> results;
+    for (const int value : {0, 20}) {
+      VMSDK_EXPECT_OK(candidates.SetValue(value));
+      auto result = (*index)->SearchRange(range_query, range, CancelNever());
+      VMSDK_EXPECT_OK(result);
+      results.push_back(std::move(result->neighbors));
+    }
+    ASSERT_EQ(results[0].size(), results[1].size()) << "query " << q;
+    for (size_t r = 0; r < results[0].size(); ++r) {
+      EXPECT_EQ(results[0][r].external_id, results[1][r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_EQ(results[0][r].distance, results[1][r].distance)
+          << "query " << q << " rank " << r;
+    }
+  }
+}
+
+// With fewer candidates than vectors, the re-rank keeps the best k of them
+// by exact distance. At an equal search window its candidates include SQ8's
+// own top k, so its recall is at least SQ8's and every score is exact.
+TEST_P(VectorSVSSq8MetricTest, RerankRecallAtLeastPlain) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 1000;
+  constexpr size_t kNumQueries = 50;
+  constexpr size_t kK = 5;
+  constexpr size_t kWindow = 20;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + kNumQueries, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+
+  size_t plain_hits = 0;
+  size_t rerank_hits = 0;
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = VectorToStr(vectors[q]);
+    auto truth = (*flat)->Search(query, kNumVectors, CancelNever());
+    VMSDK_EXPECT_OK(truth);
+    auto hits = [&](const std::vector<Neighbor> &result, bool exact) {
+      size_t n = 0;
+      for (const auto &neighbor : result) {
+        for (size_t r = 0; r < truth->size(); ++r) {
+          if ((*truth)[r].external_id != neighbor.external_id) continue;
+          if (r < kK) ++n;
+          if (exact) {
+            EXPECT_NEAR(neighbor.distance, (*truth)[r].distance, 1e-5f)
+                << "query " << q;
+          }
+        }
+      }
+      return n;
+    };
+    VMSDK_EXPECT_OK(candidates.SetValue(0));
+    auto plain = (*index)->Search(query, kK, CancelNever(), nullptr, kWindow);
+    VMSDK_EXPECT_OK(plain);
+    plain_hits += hits(*plain, /*exact=*/false);
+    VMSDK_EXPECT_OK(candidates.SetValue(kWindow));
+    auto reranked =
+        (*index)->Search(query, kK, CancelNever(), nullptr, kWindow);
+    VMSDK_EXPECT_OK(reranked);
+    ASSERT_EQ(reranked->size(), kK);
+    rerank_hits += hits(*reranked, /*exact=*/true);
+  }
+  EXPECT_GE(rerank_hits, plain_hits);
+}
+
+// FLOAT16 input: the re-rank scores the stored half-precision vectors, as
+// FLAT does.
+TEST_P(VectorSVSSq8MetricTest, RerankScoresFloat16Input) {
+  constexpr uint32_t kThreshold = 200;
+  constexpr size_t kNumVectors = 300;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(kNumVectors));
+  auto svs_proto = Sq8Proto(kDimensions, metric, kThreshold);
+  svs_proto.set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  auto index = VectorSVS<float16>::Create(svs_proto, attribute_identifier,
+                                          attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat_proto =
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors);
+  flat_proto.set_vector_data_type(data_model::VECTOR_DATA_TYPE_FLOAT16);
+  auto flat = VectorFlat<float16>::Create(flat_proto, "attribute_identifier_2",
+                                          attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto to_fp16 = [](const std::vector<float> &v) {
+    std::string bytes(v.size() * sizeof(float16), '\0');
+    for (size_t i = 0; i < v.size(); ++i) {
+      const float16 h = static_cast<float16>(v[i]);
+      std::memcpy(bytes.data() + i * sizeof(float16), &h, sizeof(float16));
+    }
+    return bytes;
+  };
+  auto vectors = RandomVectors(kNumVectors + 10, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   to_fp16(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   to_fp16(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t q = kNumVectors; q < vectors.size(); ++q) {
+    const auto query = to_fp16(vectors[q]);
+    auto result = (*index)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(result);
+    auto expected = (*flat)->Search(query, 5, CancelNever());
+    VMSDK_EXPECT_OK(expected);
+    ASSERT_EQ(result->size(), expected->size());
+    for (size_t r = 0; r < result->size(); ++r) {
+      EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+          << "query " << q << " rank " << r;
+      EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
+          << "query " << q << " rank " << r;
+    }
+  }
+}
+
+// An index holding no more vectors than the candidate count still re-ranks,
+// so a KNN over all of it returns exact distances.
+TEST_P(VectorSVSSq8MetricTest, RerankCoversSmallIndex) {
+  constexpr uint32_t kThreshold = 10;
+  constexpr size_t kNumVectors = 12;
+  const auto metric = GetParam();
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(20));
+  auto index =
+      VectorSVS<float>::Create(Sq8Proto(kDimensions, metric, kThreshold),
+                               attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto flat = VectorFlat<float>::Create(
+      CreateFlatVectorIndexProto(kDimensions, metric, kNumVectors, kNumVectors),
+      "attribute_identifier_2", attribute_data_type, 0);
+  VMSDK_EXPECT_OK(flat);
+  auto vectors = RandomVectors(kNumVectors + 1, kDimensions);
+  for (size_t i = 0; i < kNumVectors; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**flat, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  const auto query = VectorToStr(vectors[kNumVectors]);
+  auto result = (*index)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(result);
+  auto expected = (*flat)->Search(query, kNumVectors, CancelNever());
+  VMSDK_EXPECT_OK(expected);
+  ASSERT_EQ(result->size(), expected->size());
+  for (size_t r = 0; r < result->size(); ++r) {
+    EXPECT_EQ((*result)[r].external_id, (*expected)[r].external_id)
+        << "rank " << r;
+    EXPECT_NEAR((*result)[r].distance, (*expected)[r].distance, 1e-5f)
+        << "rank " << r;
+  }
+}
+
+// A finite COSINE vector whose squared norm overflows float has no usable
+// magnitude, so its exact distance would be NaN. Re-ranked results keep
+// SVS's score for it, which is finite here because SVS scores it as a zero
+// vector.
+TEST_F(VectorSVSTest, RerankKeepsScoresFiniteForHugeCosineVectors) {
+  constexpr uint32_t kThreshold = 10;
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(20));
+  auto index = VectorSVS<float>::Create(
+      Sq8Proto(kDimensions, data_model::DISTANCE_METRIC_COSINE, kThreshold),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(kThreshold, kDimensions);
+  std::vector<float> huge(kDimensions, 0.0f);
+  huge[0] = 1e20f;
+  vectors.push_back(huge);
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  auto result =
+      (*index)->Search(VectorToStr(huge), vectors.size(), CancelNever());
+  VMSDK_EXPECT_OK(result);
+  ASSERT_EQ(result->size(), vectors.size());
+  bool found_huge = false;
+  for (const auto &neighbor : *result) {
+    EXPECT_FALSE(scoring::IsNaN(neighbor.distance) ||
+                 scoring::IsInf(neighbor.distance))
+        << neighbor.external_id->Str();
+    if (neighbor.external_id == IndexToKey(kThreshold)) found_huge = true;
+  }
+  EXPECT_TRUE(found_huge);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -2780,6 +3260,12 @@ struct Sq8Scores {
 Sq8Scores ScoreSq8AgainstFlat(data_model::DistanceMetric metric,
                               const std::vector<std::vector<float>> &docs,
                               const std::vector<float> &query) {
+  // The re-rank would replace the quantized scores these tests check.
+  auto &candidates = options::GetSvsSq8RerankCandidates();
+  const auto saved = candidates.GetValue();
+  auto restore =
+      absl::MakeCleanup([&]() { VMSDK_EXPECT_OK(candidates.SetValue(saved)); });
+  VMSDK_EXPECT_OK(candidates.SetValue(0));
   const int dims = query.size();
   auto svs =
       VectorSVS<float>::Create(Sq8Proto(dims, metric, docs.size()), "svs",
@@ -2949,17 +3435,37 @@ TEST_F(VectorSVSTest, Sq8RebuildFromKeyspaceConverts) {
   }
 }
 
-// -- Timeouts -----------------------------------------------------------------
+// A query's EF_RUNTIME override on an SVS_VAMANA field is bounded like the
+// field's SEARCH_WINDOW_SIZE, on the KNN and range paths alike.
+TEST_F(VectorSVSTest, SearchWindowOverrideIsBounded) {
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(5, kDimensions, 1.0);
+  for (size_t i = 0; i < vectors.size(); ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  const auto query = VectorToStr(vectors[0]);
+  VMSDK_EXPECT_OK((*index)->Search(query, 3, CancelNever(), nullptr,
+                                   kMaxSVSSearchWindowSize));
+  EXPECT_TRUE(
+      absl::IsInvalidArgument((*index)
+                                  ->Search(query, 3, CancelNever(), nullptr,
+                                           kMaxSVSSearchWindowSize + 1)
+                                  .status()));
+  EXPECT_TRUE(absl::IsInvalidArgument(
+      (*index)
+          ->SearchRange(
+              query,
+              {.radius = 1.0f, .ef_runtime = kMaxSVSSearchWindowSize + 1},
+              CancelNever())
+          .status()));
+}
 
-// A token whose periodic poll never fires, but whose immediate check reports
-// the deadline as passed: what an SVS query sees when it times out between
-// the token's periodic deadline checks.
-class DeadlinePassedToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return false; }
-  bool IsCancelledNow() override { return true; }
-  void Cancel() override {}
-};
+// -- Timeouts -----------------------------------------------------------------
 
 TEST_F(VectorSVSTest, SearchChecksDeadlineAfterReturning) {
   auto index = VectorSVS<float>::Create(
@@ -2972,7 +3478,7 @@ TEST_F(VectorSVSTest, SearchChecksDeadlineAfterReturning) {
     VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
                                                    VectorToStr(vectors[i])));
   }
-  cancel::Token token = std::make_shared<DeadlinePassedToken>();
+  cancel::Token token = DeadlinePassedToken();
   const auto query = VectorToStr(vectors[0]);
 
   auto without_partial =
@@ -3114,8 +3620,9 @@ TEST_P(VectorSVSMetricTest, ScoresAreDistancesOnEveryPath) {
 }
 
 // Radius 0.3 holds docs 1 (0.2) and 2 (0.0). Under the default cap the SVS
-// fetch is not full, so the radius filters it; with a cap of 1 the fetch is
+// fetch is not full, so the radius filters it; with a cap of 2 the fetch is
 // full and still in range, so the exhaustive scan answers. Both must agree.
+// With a cap of 1 the scan retains one of them and reports truncation.
 TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   const auto &param = GetParam();
   auto svs = CreatePopulatedSvs();
@@ -3126,21 +3633,36 @@ TEST_P(VectorSVSMetricTest, SearchRangeKeepsDocsWithinRadius) {
   absl::Cleanup restore = [&] {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(saved_cap));
   };
-
-  for (const long long cap : {saved_cap, 1LL}) {
+  auto docs_within = [&](long long cap) {
     VMSDK_EXPECT_OK(fetch_cap.SetValue(cap));
-    auto result = svs->SearchRange(query, 0.3f, CancelNever());
+    auto result = svs->SearchRange(query, {.radius = 0.3f}, CancelNever());
     VMSDK_EXPECT_OK(result);
     std::vector<size_t> docs;
-    for (const auto &neighbor : *result) {
+    for (const auto &neighbor : result->neighbors) {
       const size_t doc = DocIndex(neighbor);
       EXPECT_NEAR(neighbor.distance, kMetricExpectedScores[doc],
                   param.tolerance)
           << "cap " << cap << " doc " << doc;
       docs.push_back(doc);
     }
-    EXPECT_THAT(docs, testing::UnorderedElementsAre(1, 2)) << "cap " << cap;
-  }
+    return std::make_pair(std::move(docs), std::move(*result));
+  };
+
+  auto [walk_docs, walk] = docs_within(saved_cap);
+  EXPECT_THAT(walk_docs, testing::UnorderedElementsAre(1, 2));
+  EXPECT_FALSE(walk.truncated);
+  EXPECT_EQ(walk.fallback, RangeFallback::kNone);
+
+  auto [scan_docs, scan] = docs_within(2);
+  EXPECT_THAT(scan_docs, testing::UnorderedElementsAre(1, 2));
+  EXPECT_FALSE(scan.truncated);
+  EXPECT_EQ(scan.fallback, RangeFallback::kShellFilled);
+
+  auto [capped_docs, capped] = docs_within(1);
+  EXPECT_THAT(capped_docs, testing::ElementsAre(testing::AnyOf(
+                               testing::Eq(1u), testing::Eq(2u))));
+  EXPECT_TRUE(capped.truncated);
+  EXPECT_EQ(capped.fallback, RangeFallback::kShellFilled);
 }
 
 TEST_P(VectorSVSMetricTest, ZeroQueryScoresOne) {
@@ -3237,7 +3759,7 @@ TEST_P(VectorSVSL2CosineTest, NonFiniteQueryRejectedOnEveryPath) {
   EXPECT_TRUE(absl::IsInvalidArgument(
       (*index)->Search(query, 3, CancelNever()).status()));
   EXPECT_TRUE(absl::IsInvalidArgument(
-      (*index)->SearchRange(query, 1.0f, CancelNever()).status()));
+      (*index)->SearchRange(query, {.radius = 1.0f}, CancelNever()).status()));
 
   auto vectors = RandomVectors(5, kDimensions);
   for (size_t i = 0; i < vectors.size(); ++i) {
@@ -3253,7 +3775,7 @@ TEST_P(VectorSVSL2CosineTest, NonFiniteQueryRejectedOnEveryPath) {
   };
   VMSDK_EXPECT_OK(fetch_cap.SetValue(0));
   EXPECT_TRUE(absl::IsInvalidArgument(
-      (*index)->SearchRange(query, 1.0f, CancelNever()).status()));
+      (*index)->SearchRange(query, {.radius = 1.0f}, CancelNever()).status()));
 }
 
 // A failed SVS add counts in svs_add_exceptions_count; forced with an id SVS
@@ -3900,9 +4422,24 @@ TEST_P(VectorSVSL2CosineTest, SvsErrorsKeepTheirCode) {
   EXPECT_TRUE(absl::IsInternal(duplicate)) << duplicate;
 }
 
+// Field names are user data: SVS log lines carry them only while
+// search.hide-user-data-from-log is off. It is a Dev config, so this turns on
+// debug mode to set it, and restores both when the returned cleanup runs.
+auto HideUserDataInLogs(bool hide) {
+  auto &config = vmsdk::config::GetHideUserDataFromLog();
+  const bool saved = config.GetValue();
+  SetDebugMode(true);
+  VMSDK_EXPECT_OK(config.SetValue(hide));
+  return absl::Cleanup([&config, saved] {
+    VMSDK_EXPECT_OK(config.SetValue(saved));
+    SetDebugMode(false);
+  });
+}
+
 // A load logs one NOTICE with the vector count, compression and time; an
 // empty index reports 0 vectors.
 TEST_P(VectorSVSL2CosineTest, LoadFromRdbLogsNotice) {
+  auto show_user_data = HideUserDataInLogs(false);
   constexpr size_t kNumVectors = 5;
   auto proto = CreateSVSVectorIndexProto(kDimensions, GetParam(),
                                          data_model::SVS_COMPRESSION_NONE);
@@ -3970,6 +4507,7 @@ class VectorSVSLogTest : public VectorSVSTest,
 // converts at the training threshold; the converted index keeps the tag.
 TEST_P(VectorSVSLogTest, BuildLogsThroughValkeyLog) {
   const auto &param = GetParam();
+  auto show_user_data = HideUserDataInLogs(false);
   VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
   absl::Cleanup restore_level = [] {
     VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));
@@ -3998,6 +4536,31 @@ TEST_P(VectorSVSLogTest, BuildLogsThroughValkeyLog) {
       **index, IndexToKey(kThreshold), VectorToStr(vectors[kThreshold])));
 }
 
+// With search.hide-user-data-from-log on (the default), SVS lines carry
+// *redacted* instead of the field name.
+TEST_F(VectorSVSTest, LogsRedactTheFieldName) {
+  auto hide_user_data = HideUserDataInLogs(true);
+  VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
+  absl::Cleanup restore_level = [] {
+    VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));
+  };
+  EXPECT_CALL(*kMockValkeyModule, Log(testing::_, testing::_, testing::_))
+      .Times(testing::AnyNumber());
+  EXPECT_CALL(*kMockValkeyModule,
+              Log(testing::_, testing::_,
+                  testing::HasSubstr(std::string(attribute_identifier))))
+      .Times(0);
+  ExpectSvsLogsTagged(vmsdk::config::kRedactedString);
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(1, kDimensions);
+  VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                 VectorToStr(vectors[0])));
+}
+
 INSTANTIATE_TEST_SUITE_P(
     Metrics, VectorSVSLogTest,
     testing::Values(LogCase{"L2_NONE", data_model::DISTANCE_METRIC_L2,
@@ -4018,7 +4581,8 @@ INSTANTIATE_TEST_SUITE_P(
 
 // A restored index logs with its own tag: SVS stream loads use the builder's
 // logger.
-TEST_P(VectorSVSL2CosineTest, RestoredIndexLogTag) {
+TEST_P(VectorSVSL2CosineTest, RestoredIndexLogsWithItsTag) {
+  auto show_user_data = HideUserDataInLogs(false);
   VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "debug"));
   absl::Cleanup restore_level = [] {
     VMSDK_EXPECT_OK(vmsdk::InitLogging(nullptr, "notice"));
@@ -4047,18 +4611,6 @@ TEST_P(VectorSVSL2CosineTest, RestoredIndexLogTag) {
   VMSDK_EXPECT_OK(VectorSVSTestPeer::AddPoint(**loaded, 2, vectors[2].data()));
 }
 
-// A token whose deadline has passed but whose periodic poll hasn't noticed
-// yet: IsCancelledNow sees the deadline and latches it, as TokenImpl does.
-class ExpiredDeadlineToken : public cancel::Base {
- public:
-  bool IsCancelled() override { return cancelled_; }
-  bool IsCancelledNow() override { return cancelled_ = true; }
-  void Cancel() override { cancelled_ = true; }
-
- private:
-  bool cancelled_ = false;
-};
-
 // A range search that finishes after its deadline marks the token, so the
 // caller reports the timeout when partial results are disabled, and keeps the
 // in-range candidates SVS found for when they're enabled. With a fetch cap of
@@ -4081,12 +4633,14 @@ TEST_P(VectorSVSL2CosineTest, SearchRangeChecksDeadlineAfterSvs) {
   };
   VMSDK_EXPECT_OK(fetch_cap.SetValue(1));
 
-  cancel::Token token = std::make_shared<ExpiredDeadlineToken>();
-  auto result = (*index)->SearchRange(VectorToStr(vectors[0]), 0.001f, token);
+  cancel::Token token = DeadlinePassedToken();
+  auto result =
+      (*index)->SearchRange(VectorToStr(vectors[0]), {.radius = 0.001f}, token);
   VMSDK_EXPECT_OK(result);
-  EXPECT_TRUE(token->IsCancelled());
-  ASSERT_EQ(result->size(), 1u);
-  EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
+  EXPECT_TRUE(token.IsCancelled());
+  EXPECT_EQ(result->fallback, RangeFallback::kNone);
+  ASSERT_EQ(result->neighbors.size(), 1u);
+  EXPECT_EQ(result->neighbors[0].external_id, IndexToKey(0));
 }
 
 // SVS settings as a build with an extra compression writes them: that

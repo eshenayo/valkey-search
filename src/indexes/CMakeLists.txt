@@ -112,7 +112,8 @@ target_link_libraries(tag PUBLIC rax_lib)
 set(SRCS_VECTOR_SVS ${CMAKE_CURRENT_LIST_DIR}/vector_svs.cc
                     ${CMAKE_CURRENT_LIST_DIR}/vector_svs.h
                     ${CMAKE_CURRENT_LIST_DIR}/svs_capabilities.cc
-                    ${CMAKE_CURRENT_LIST_DIR}/svs_capabilities.h)
+                    ${CMAKE_CURRENT_LIST_DIR}/svs_capabilities.h
+                    ${CMAKE_CURRENT_LIST_DIR}/svs_limits.h)
 
 valkey_search_add_static_library(vector_svs "${SRCS_VECTOR_SVS}")
 target_include_directories(vector_svs PUBLIC ${CMAKE_CURRENT_LIST_DIR})
@@ -122,10 +123,12 @@ target_link_libraries(vector_svs PUBLIC vector_type)
 target_link_libraries(vector_svs PUBLIC attribute_data_type)
 target_link_libraries(vector_svs PUBLIC metrics)
 target_link_libraries(vector_svs PUBLIC rdb_serialization)
+target_link_libraries(vector_svs PUBLIC scoring)
 target_link_libraries(vector_svs PUBLIC string_interning)
 target_link_libraries(vector_svs PUBLIC hnswlib_vmsdk)
 target_link_libraries(vector_svs PUBLIC vmsdklib)
 target_link_libraries(vector_svs PUBLIC valkey_module)
+target_link_libraries(vector_svs PRIVATE highwayhash)
 
 # Submodule vs prebuilt SVS C API is selected in third_party/CMakeLists.txt.
 if(TARGET svs_c_api_static)

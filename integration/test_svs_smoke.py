@@ -15,6 +15,7 @@ import struct
 
 import pytest
 from valkey.client import Valkey
+from valkey.exceptions import ResponseError
 from valkeytestframework.util import waiters
 
 from ft_info_parser import FTInfoParser
@@ -23,6 +24,9 @@ from valkey_search_test_case import (
     ValkeySearchTestCaseDebugMode,
 )
 from valkeytestframework.conftest import resource_port_tracker
+from utils import requires_svs
+
+pytestmark = requires_svs
 
 
 DIM = 4
@@ -402,7 +406,12 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
                                        abs=1e-5)
 
         client.hset(f"s:{len(docs) - 1}", mapping={"v": _fp32(docs[-1])})
-        built = scores("sq8", len(docs))
+        # SQ8's own scores, with the re-rank off.
+        client.config_set("search.svs-sq8-rerank-candidates", "0")
+        try:
+            built = scores("sq8", len(docs))
+        finally:
+            client.config_set("search.svs-sq8-rerank-candidates", "20")
         assert _v_index(client, "sq8")["algorithm"]["compression_pending"] \
             == 0
         assert int(client.info("SEARCH")["search_svs_conversions_count"]) \
@@ -424,6 +433,41 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
                 tolerance = (2 / 255) / 2 + 1e-6
             assert built[key] == pytest.approx(exact[key], abs=tolerance), \
                 f"doc {i}"
+
+        # With the re-rank on (default 20 candidates, or K if larger), KNN
+        # scores are exact, so they match FLAT's for a small and a full K;
+        # with it off a KNN returns SQ8's own scores.
+        def top(index, k=3):
+            return _score_map(client.execute_command(
+                "FT.SEARCH", index, f"*=>[KNN {k} @v $q]",
+                "PARAMS", "2", "q", _fp32(query), "LIMIT", "0", str(k),
+                "DIALECT", "2",
+            ))
+
+        assert top("sq8") == pytest.approx(top("flat"), abs=1e-5)
+        assert top("sq8", len(docs)) == pytest.approx(
+            top("flat", len(docs)), abs=1e-5)
+        client.config_set("search.svs-sq8-rerank-candidates", "0")
+        try:
+            plain = top("sq8")
+        finally:
+            client.config_set("search.svs-sq8-rerank-candidates", "20")
+        assert plain == pytest.approx({key: built[key] for key in plain},
+                                      abs=1e-6)
+
+    def test_sq8_rerank_candidates_share_the_search_window_bound(self):
+        """The candidate count raises the search window, so it is bounded
+        like SEARCH_WINDOW_SIZE."""
+        client: Valkey = self.server.get_new_client()
+        name = "search.svs-sq8-rerank-candidates"
+        try:
+            client.config_set(name, "4096")
+            assert client.config_get(name)[name] == "4096"
+            with pytest.raises(ResponseError):
+                client.config_set(name, "4097")
+            assert client.config_get(name)[name] == "4096"
+        finally:
+            client.config_set(name, "20")
 
     @pytest.mark.parametrize("metric", ["IP", "COSINE"])
     def test_alpha_above_one_rejected_for_ip_cosine(self, metric):
@@ -717,6 +761,9 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
         first reservation is half that of the same FLOAT32 index. FT.INFO
         reports INITIAL_CAP as the capacity."""
         client: Valkey = self.server.get_new_client()
+        # Keep the shared vector chunks out of the external-memory count, so
+        # it measures only SVS's allocator.
+        client.config_set("search.vector-chunk-huge-pages", "no")
 
         def reserved_bytes(index, vtype, encode):
             before = _module_external_memory(client)
@@ -732,8 +779,11 @@ class TestSVSVamanaSmoke(ValkeySearchTestCaseBase):
             assert _v_index(client, index)["capacity"] == 4096
             return _module_external_memory(client) - before
 
-        fp32 = reserved_bytes("cap32", "FLOAT32", _fp32)
-        fp16 = reserved_bytes("cap16", "FLOAT16", _fp16)
+        try:
+            fp32 = reserved_bytes("cap32", "FLOAT32", _fp32)
+            fp16 = reserved_bytes("cap16", "FLOAT16", _fp16)
+        finally:
+            client.config_set("search.vector-chunk-huge-pages", "yes")
         assert fp16 * 2 == pytest.approx(fp32, rel=0.25), (fp16, fp32)
 
     def test_knn_with_tag_filter_returns_only_matching(self):
