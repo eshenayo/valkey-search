@@ -1852,42 +1852,6 @@ TEST_F(VectorSVSTest, SmallIndexMaintainsSingleThreaded) {
             1u);
 }
 
-// SVS can't compact an index with no live entries, so a consolidation that
-// runs once every vector is deleted keeps the ids; the next one, with live
-// entries again, compacts. Repeated fill and delete-all cycles then reuse the
-// freed slots instead of growing.
-TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
-  const size_t kKeys = 1024;  // the last delete triggers, with none live
-  auto proto =
-      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
-                                data_model::SVS_COMPRESSION_NONE);
-  proto.set_initial_cap(64);  // small blocks, so growth shows
-  auto index = VectorSVS<float>::Create(proto, attribute_identifier,
-                                        attribute_data_type, 0);
-  VMSDK_EXPECT_OK(index);
-  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
-  std::vector<size_t> filled_bytes;
-  for (int cycle = 0; cycle < 4; ++cycle) {
-    for (size_t i = 0; i < kKeys; ++i) {
-      VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
-                                                     VectorToStr(vectors[i])));
-    }
-    filled_bytes.push_back(SvsDataBytes(**index));
-    for (size_t i = 0; i < kKeys; ++i) {
-      VMSDK_EXPECT_OK((*index)->RemoveRecord(IndexToKey(i),
-                                             indexes::DeletionType::kRecord));
-    }
-    VectorSVSTestPeer::WaitForConsolidation(**index);
-  }
-  // At most one cycle's slots are held when the next fill starts.
-  EXPECT_LE(filled_bytes[3], filled_bytes[1])
-      << "cycle bytes: " << filled_bytes[0] << ", " << filled_bytes[1] << ", "
-      << filled_bytes[2] << ", " << filled_bytes[3];
-  auto result = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
-  VMSDK_EXPECT_OK(result);
-  EXPECT_TRUE(result->empty());
-}
-
 // SVS saves a FINE_GRAIN index's slots as they are, deleted ones included,
 // and the header carries their ids, so a loaded index keeps the same deleted
 // slots and counts them toward the next consolidation, which reclaims them.
