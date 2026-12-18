@@ -13,10 +13,10 @@ option(SVS_C_API_PREBUILT
        "Link the prebuilt SVS C API (LVQ/LeanVec) instead of compiling third_party/svs" OFF)
 # TODO: switch to a versioned release once one ships svs-c-api-no-omp.
 set(SVS_C_API_URL
-    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-12-15-298.tar.gz"
+    "https://github.com/intel/ScalableVectorSearch/releases/download/nightly/svs-c-api-no-omp-2026-12-17-313.tar.gz"
     CACHE STRING "Prebuilt SVS C API tarball: a release URL or a local path")
 set(SVS_C_API_URL_HASH
-    "SHA256=4807e98600941af94b3731e9caa6ed6a7ae2039073af85ed5f301900be6f8a8d"
+    "SHA256=755768e767b0b30f9bd0d60131a076d6773de5d58592acd416b7d01cda5941f5"
     CACHE STRING "Hash of SVS_C_API_URL; empty skips verification")
 # Every SVS C API function the module calls; keep in sync with src/indexes.
 set(SVS_C_API_REQUIRED_ENTRY_POINTS
