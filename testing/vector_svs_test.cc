@@ -93,13 +93,17 @@ class VectorSVSTestPeer {
   static void ConsolidateConcurrently(VectorSVS<float> &index) {
     index.ConsolidateConcurrently();
   }
-  // Waits for a background consolidation the writer pool is running.
+  // Waits for a background consolidation the writer pool is running, and for
+  // the reset check after it (counted as maintenance before the flag clears).
   static void WaitForConsolidation(const VectorSVS<float> &index) {
     const absl::Time deadline = absl::Now() + absl::Seconds(30);
-    while (index.consolidating_.load() && absl::Now() < deadline) {
+    auto busy = [&] {
+      return index.consolidating_.load() || RunningMaintenance() > 0;
+    };
+    while (busy() && absl::Now() < deadline) {
       absl::SleepFor(absl::Milliseconds(1));
     }
-    EXPECT_FALSE(index.consolidating_.load()) << "consolidation still running";
+    EXPECT_FALSE(busy()) << "consolidation still running";
   }
   static int RunningMaintenance() ABSL_NO_THREAD_SAFETY_ANALYSIS {
     absl::MutexLock lock(&SvsMaintenance::mutex_);
@@ -171,10 +175,11 @@ class VectorSVSTest : public ValkeySearchTest {
  public:
   // Enabling a pause point flips a process-global switch that makes every
   // BACKGROUND_PAUSEPOINT take a mutex; put it back so later tests keep
-  // their interleavings.
+  // their interleavings. After the base TearDown, which waits for the writer
+  // pool's tasks, so no background pass reads the switch as it changes.
   void TearDown() override {
-    vmsdk::debug::pause_points_enabled = false;
     ValkeySearchTest::TearDown();
+    vmsdk::debug::pause_points_enabled = false;
   }
   HashAttributeDataType hash_attribute_data_type_;
   const char *attribute_identifier = "attribute_identifier_1";
@@ -1272,8 +1277,14 @@ TEST_P(VectorSVSSaveRaceTest, SaveWhileWriterIsBetweenMapAndSvs) {
   VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
                                                  VectorToStr(vectors[0])));
   if (!remove_case) {
-    // Leave an SVS handle with no live entries for the add to land in.
+    // Leave an SVS handle with no live entries for the add to land in. A pass
+    // is "scheduled", so the delete doesn't start one, which would free the
+    // emptied handle (and read the pause points' global switch as the test
+    // sets it).
+    VectorSVSTestPeer::SetConsolidating(**index, true);
     VMSDK_EXPECT_OK((*index)->RemoveRecord(IndexToKey(0), DeletionType::kNone));
+    VectorSVSTestPeer::SetConsolidating(**index, false);
+    ASSERT_NE(VectorSVSTestPeer::Handle(**index), nullptr);
   }
 
   // The vector record is built on the main thread, as the writer pool's
@@ -1698,9 +1709,9 @@ TEST_F(VectorSVSTest, ModifyChurnConsolidatesDeletedSlots) {
   }
 }
 
-// Deleting every entry triggers consolidation with nothing left to compact
-// (SVS can't compact an empty index), so the ids stay listed; the index must
-// keep working, and the next consolidation with live entries clears them.
+// Deleting every entry past the trigger leaves nothing to compact (SVS can't
+// compact an empty index), so the index frees its handle; it must keep
+// accepting writes, which build a new one.
 TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   const size_t kKeys = 1100;  // past the 1024-slot trigger
   auto index = VectorSVS<float>::Create(
@@ -1719,6 +1730,9 @@ TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   }
   VectorSVSTestPeer::WaitForConsolidation(**index);
   EXPECT_EQ(AsBase(*index)->GetLabelCount(), 0u);
+  // Emptied, so its handle is freed and no deleted slot stays counted.
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
 
   VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
                                                  VectorToStr(vectors[0])));
@@ -1727,12 +1741,13 @@ TEST_F(VectorSVSTest, DeleteAllConsolidatesAndKeepsAcceptingWrites) {
   ASSERT_EQ(result->size(), 1u);
   EXPECT_EQ((*result)[0].external_id, IndexToKey(0));
 
+  // One delete with a key still live stays below the trigger.
   VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(1),
                                                  VectorToStr(vectors[1])));
   VMSDK_EXPECT_OK(
       (*index)->RemoveRecord(IndexToKey(1), indexes::DeletionType::kRecord));
   VectorSVSTestPeer::WaitForConsolidation(**index);
-  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 1u);
 }
 
 // A restored index is FINE_GRAIN, so it consolidates in the background like
@@ -1872,6 +1887,139 @@ TEST_F(VectorSVSTest, FillAndDeleteAllCyclesReuseSlots) {
   auto result = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
   VMSDK_EXPECT_OK(result);
   EXPECT_TRUE(result->empty());
+}
+
+// Deleting every key frees the SVS handle, so an emptied index holds no SVS
+// memory or deleted slots, even when the last deletes stay below the
+// consolidation trigger. The next add builds a new handle.
+TEST_F(VectorSVSTest, EmptiedIndexReleasesItsHandle) {
+  const size_t kKeys = 100;  // below the 1024 consolidation trigger
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(kKeys, kDimensions, 5.0);
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  for (size_t i = 0; i < kKeys; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  VectorSVSTestPeer::WaitForConsolidation(**index);
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+  auto empty = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(empty);
+  EXPECT_TRUE(empty->empty());
+
+  VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                 VectorToStr(vectors[0])));
+  EXPECT_NE(VectorSVSTestPeer::Handle(**index), nullptr);
+  auto found = (*index)->Search(VectorToStr(vectors[0]), 1, CancelNever());
+  VMSDK_EXPECT_OK(found);
+  ASSERT_EQ(found->size(), 1u);
+  EXPECT_EQ((*found)[0].external_id, IndexToKey(0));
+}
+
+// Waits until `n` threads are parked at `point`; false on timeout.
+bool WaitForPausePointWaiters(absl::string_view point, size_t n) {
+  const absl::Time deadline = absl::Now() + absl::Seconds(10);
+  while (vmsdk::debug::PausePointWaiters(point).value_or(0) < n &&
+         absl::Now() < deadline) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  return vmsdk::debug::PausePointWaiters(point).value_or(0) >= n;
+}
+
+// The last delete is still between its SVS delete and its label erase when a
+// pass checks for an emptied index, so the check can't reset it. The pass has
+// already cleared its flag by then, so the delete schedules its own pass,
+// which does.
+TEST_F(VectorSVSTest, LastDeleteDuringAPassStillReleasesTheHandle) {
+  constexpr absl::string_view kRemove = "svs_remove_after_svs_delete";
+  constexpr absl::string_view kReset = "svs_consolidate_after_reset";
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(1, kDimensions, 5.0);
+  VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                 VectorToStr(vectors[0])));
+  vmsdk::debug::PausePointControl(kRemove, true);
+  vmsdk::debug::PausePointControl(kReset, true);
+  absl::Cleanup release = [&] {
+    vmsdk::debug::PausePointControl(kRemove, false);
+    vmsdk::debug::PausePointControl(kReset, false);
+  };
+  std::thread remover([&] {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(0), indexes::DeletionType::kRecord));
+  });
+  ASSERT_TRUE(WaitForPausePointWaiters(kRemove, 1));
+  // A pass, scheduled as MaybeConsolidate would, finds no live entry in SVS
+  // but the label still in the map, and parks after its reset check.
+  VectorSVSTestPeer::SetConsolidating(**index, true);
+  std::thread pass(
+      [&] { VectorSVSTestPeer::ConsolidateConcurrently(**index); });
+  ASSERT_TRUE(WaitForPausePointWaiters(kReset, 1));
+  EXPECT_NE(VectorSVSTestPeer::Handle(**index), nullptr);
+  // The delete finishes: its own pass resets the index and parks there too.
+  vmsdk::debug::PausePointControl(kRemove, false);
+  EXPECT_TRUE(WaitForPausePointWaiters(kReset, 2))
+      << "the last delete didn't schedule a pass";
+  vmsdk::debug::PausePointControl(kReset, false);
+  remover.join();
+  pass.join();
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_EQ(VectorSVSTestPeer::DeletedIdCount(**index), 0u);
+}
+
+// The reset after a failed pass counts as maintenance, so shutdown waits for
+// it, and after a stop it's skipped.
+TEST_F(VectorSVSTest, ResetOfAnEmptiedIndexCountsAsMaintenance) {
+  constexpr absl::string_view kReset = "svs_consolidate_after_reset";
+  auto index = VectorSVS<float>::Create(
+      CreateSVSVectorIndexProto(kDimensions, data_model::DISTANCE_METRIC_L2,
+                                data_model::SVS_COMPRESSION_NONE),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = DeterministicallyGenerateVectors(1, kDimensions, 5.0);
+  // Emptied, with the reset left to the next pass: a pass is "scheduled",
+  // so the delete doesn't start one.
+  auto empty_it = [&] {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(0),
+                                                   VectorToStr(vectors[0])));
+    VectorSVSTestPeer::SetConsolidating(**index, true);
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(0), indexes::DeletionType::kRecord));
+    VectorSVSTestPeer::SetConsolidating(**index, false);
+    ASSERT_NE(VectorSVSTestPeer::Handle(**index), nullptr);
+  };
+  empty_it();
+  vmsdk::debug::PausePointControl(kReset, true);
+  std::thread pass(
+      [&] { VectorSVSTestPeer::ConsolidateConcurrently(**index); });
+  const bool parked = WaitForPausePointWaiters(kReset, 1);
+  EXPECT_TRUE(parked);
+  EXPECT_EQ(VectorSVSTestPeer::RunningMaintenance(), 1)
+      << "the reset isn't counted as maintenance";
+  vmsdk::debug::PausePointControl(kReset, false);
+  pass.join();
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+
+  empty_it();
+  absl::Cleanup resume = [] { VectorSVSTestPeer::ResumeMaintenance(); };
+  SvsMaintenance::Stop();
+  VectorSVSTestPeer::ConsolidateConcurrently(**index);
+  EXPECT_NE(VectorSVSTestPeer::Handle(**index), nullptr)
+      << "the reset ran after the stop";
+  VectorSVSTestPeer::ResumeMaintenance();
+  VectorSVSTestPeer::ConsolidateConcurrently(**index);
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
 }
 
 // SVS saves a FINE_GRAIN index's slots as they are, deleted ones included,
@@ -2149,6 +2297,36 @@ std::vector<std::vector<float>> RandomVectors(size_t count, int dimensions) {
 AttributeData VectorData(VectorBase &index, int i,
                          const std::vector<float> &vector) {
   return std::move(PrepareRecord(index, i, vector).data);
+}
+
+// An emptied SQ8 index starts over like a new one: uncompressed until it
+// holds TRAINING_THRESHOLD vectors again, then converted from those.
+TEST_F(VectorSVSTest, EmptiedSq8IndexTrainsAgain) {
+  constexpr uint32_t kThreshold = 64;
+  auto index = VectorSVS<float>::Create(
+      Sq8Proto(kDimensions, data_model::DISTANCE_METRIC_L2, kThreshold),
+      attribute_identifier, attribute_data_type, 0);
+  VMSDK_EXPECT_OK(index);
+  auto vectors = RandomVectors(2 * kThreshold, kDimensions);
+  for (size_t i = 0; i < kThreshold; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+  }
+  ASSERT_FALSE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t i = 0; i < kThreshold; ++i) {
+    VMSDK_EXPECT_OK(
+        (*index)->RemoveRecord(IndexToKey(i), indexes::DeletionType::kRecord));
+  }
+  VectorSVSTestPeer::WaitForConsolidation(**index);
+  EXPECT_EQ(VectorSVSTestPeer::Handle(**index), nullptr);
+  EXPECT_TRUE(VectorSVSTestPeer::CompressionPending(**index));
+  for (size_t i = kThreshold; i < 2 * kThreshold; ++i) {
+    VMSDK_EXPECT_OK(testing_infra::AddVectorRecord(**index, IndexToKey(i),
+                                                   VectorToStr(vectors[i])));
+    EXPECT_EQ(VectorSVSTestPeer::CompressionPending(**index),
+              i + 1 < 2 * kThreshold)
+        << "after " << i + 1 - kThreshold << " adds";
+  }
 }
 
 class VectorSVSSq8MetricTest
